@@ -26,6 +26,8 @@ MATCH_BEFORE_DEPARTURE_S = 2 * 3600.0
 # … until this long after its arrival time (or departure + MAX_FLIGHT_S if no arrival is known).
 MATCH_AFTER_ARRIVAL_S = 1800.0
 MAX_FLIGHT_S = 18 * 3600.0
+# Bounds the per-cycle work of "filed, not seen yet" alerts (soonest first).
+MAX_CANDIDATES = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,8 @@ class FiledFlight:
     departed_at: float | None = None
     arrived_at: float | None = None
     cancelled: bool = False
+    first_seen: float | None = None  # sourceTimeStamp of the first message we kept
+    seen_at: float | None = None  # first time a live (ADS-B) aircraft was matched to this plan
 
     @property
     def departure_time(self) -> float | None:
@@ -73,6 +77,8 @@ class FiledFlight:
         """Merge an update. Older messages (TFMS delivers some late) only fill in gaps."""
         newer = u.sent_at >= self.updated_at
         changed = False
+        if self.first_seen is None or u.sent_at < self.first_seen:
+            self.first_seen = u.sent_at
         for name in _MERGED:
             value = getattr(u, name)
             if value is None or value is False:
@@ -139,34 +145,36 @@ class SwimFlights:
     # ---- persistence -------------------------------------------------------------------------
 
     async def load(self, now: float) -> None:
+        # Kept by last_relevant, like prune: an old plan for a flight arriving today still counts.
         rows = await self.db.fetchall(
-            "SELECT data_json FROM swim_flights WHERE updated_at >= ? "
-            "ORDER BY updated_at DESC LIMIT ?",
-            (now - KEEP_S, MAX_FLIGHTS),
+            "SELECT data_json FROM swim_flights ORDER BY updated_at DESC LIMIT ?",
+            (MAX_FLIGHTS,),
         )
         for r in rows:
             try:
                 f = FiledFlight.from_json(json.loads(r["data_json"]))
             except (TypeError, ValueError):
                 continue
-            self._put(f)
+            if f.last_relevant >= now - KEEP_S:
+                self._put(f)
         for code in {c for f in self.flights.values() for c in (f.origin, f.destination) if c}:
             await self.airport(code)
 
     async def flush(self) -> int:
         if not self.dirty:
             return 0
+        keys = set(self.dirty)
         rows = [
             (f.key, f.acid, f.updated_at, json.dumps(f.to_json()))
-            for k in self.dirty
+            for k in keys
             if (f := self.flights.get(k)) is not None
         ]
-        self.dirty.clear()
         await self.db.executemany(
             "INSERT OR REPLACE INTO swim_flights (key, acid, updated_at, data_json) "
             "VALUES (?, ?, ?, ?)",
             rows,
         )
+        self.dirty -= keys  # only once written: a failed write is retried on the next flush
         return len(rows)
 
     async def prune(self, now: float) -> int:
@@ -174,7 +182,13 @@ class SwimFlights:
         old = [k for k, f in self.flights.items() if f.last_relevant < cutoff]
         for k in old:
             self._drop(k)
-        await self.db.execute("DELETE FROM swim_flights WHERE updated_at < ?", (cutoff,))
+        # Same rule as memory (last_relevant, not updated_at): a plan filed days ago for a flight
+        # that's still relevant must survive a restart. Rows no longer in memory go by age.
+        stale = await self.db.fetchall(
+            "SELECT key FROM swim_flights WHERE updated_at < ?", (cutoff,)
+        )
+        gone = [(r["key"],) for r in stale if r["key"] not in self.flights]
+        await self.db.executemany("DELETE FROM swim_flights WHERE key = ?", gone)
         return len(old)
 
     # ---- updates -----------------------------------------------------------------------------
@@ -210,7 +224,7 @@ class SwimFlights:
                 u = replace(u, origin=origin, destination=destination)
             f = self.flights.get(u.key)
             if f is None:
-                f = FiledFlight(u.key, u.acid, u.sent_at, u.msg_type)
+                f = FiledFlight(u.key, u.acid, u.sent_at, u.msg_type, first_seen=u.sent_at)
                 f.apply(u)
                 self._put(f)
             else:
@@ -257,6 +271,14 @@ class SwimFlights:
             self._drop(f.key)
             self.evicted += 1
 
+    def mark_seen(self, keys: set[str], t: float) -> None:
+        """These plans are being flown by aircraft on ADS-B: never "filed, not seen" again."""
+        for k in keys:
+            f = self.flights.get(k)
+            if f is not None and f.seen_at is None:
+                f.seen_at = t
+                self.dirty.add(k)
+
     # ---- queries -----------------------------------------------------------------------------
 
     def best_for(
@@ -296,3 +318,26 @@ class SwimFlights:
         ]  # fmt: skip
         out.sort(key=lambda f: f.departure_time or f.arrival_time or 0.0)
         return out[:limit]
+
+    def filed_candidates(
+        self, now: float, flown: set[str], replay: bool = False
+    ) -> list[FiledFlight]:
+        """Flights that could still turn up and no live aircraft flies (or has flown): the
+        "filed, not on ADS-B yet" alert candidates. `replay` judges what was known at `now`
+        (first message by then; never-seen is up to the caller) instead of right now."""
+        out = []
+        for f in self.flights.values():
+            if f.cancelled or f.arrived_at is not None or f.key in flown:
+                continue
+            if replay:
+                if (f.first_seen if f.first_seen is not None else f.updated_at) > now:
+                    continue
+            elif f.seen_at is not None:
+                continue
+            dep, arr = f.departure_time, f.arrival_time
+            end = arr if arr is not None else (dep + MAX_FLIGHT_S if dep is not None else None)
+            if end is None or end < now - MATCH_AFTER_ARRIVAL_S:
+                continue
+            out.append(f)
+        out.sort(key=lambda f: (f.arrival_time or f.departure_time or 0.0, f.key))
+        return out[:MAX_CANDIDATES]

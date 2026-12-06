@@ -20,6 +20,11 @@
 
 <div class="stack">
   <label class="check"><input type="checkbox" bind:checked={n.enabled} /> Send notifications for this filter</label>
+  <label class="check" title="Needs FAA SWIM (Settings → Sources). Conditions on position, height, prediction and history are unknown for these flights, so put 'Filed to arrive here' next to them in an 'any of' group.">
+    <input type="checkbox" bind:checked={definition.include_filed} />
+    Also alert on filed flights not yet seen on ADS-B
+    <span class="hint">FAA flight plans to or from your airports, hours ahead (e.g. "C-17 RCH123 filed into your airport, ETA 14:20"); the same notification updates when the aircraft shows up</span>
+  </label>
 
   {#if n.enabled}
     <fieldset class="when">
@@ -51,6 +56,12 @@
         Distances and directions relative to
         <select bind:value={definition.display_place_id}>
           <option value={null}>— none —</option>
+          {#if catalog.places.some((p) => p.role === 'airport') || definition.display_place_id === -1}
+            <option value={-1}>The airport it matched (or the nearest active one)</option>
+          {/if}
+          {#if catalog.places.some((p) => p.role === 'area') || definition.display_place_id === -2}
+            <option value={-2}>The area it matched (or the nearest active one)</option>
+          {/if}
           <option value={0}>Nearest active viewpoint</option>
           {#each catalog.places as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>

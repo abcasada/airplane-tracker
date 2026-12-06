@@ -1,5 +1,5 @@
-"""Flightradar24 as a paid, never-polled source: on-demand lookups and gap-fill for filter
-candidates the free feeds lost.
+"""Flightradar24 as a paid, never-polled source: on-demand lookups and gap-fill for followed
+aircraft (and, when switched on, recently matched ones) the free feeds lost.
 
 Every request passes, in order: the on/off switch, the per-identifier cache (`cache` table,
 namespace `fr24`), the monthly credit cap (`CreditMeter`; gap-fill also stays under the even-pace
@@ -20,6 +20,7 @@ import httpx
 from app.clock import Clock
 from app.config import Settings
 from app.db import Database
+from app.enrich.routes import Route, RouteLeg
 from app.sources.base import SourceBatch, SourceError
 from app.sources.fr24 import (
     MAX_PER_PARAM,
@@ -50,6 +51,12 @@ GAP_FILL_TICK_S = 30.0
 GAP_FILL_INTERVAL_S = 300.0  # per aircraft, while FR24 keeps finding it
 GAP_FILL_MAX_BACKOFF_S = 6 * 3600.0  # per aircraft, while FR24 doesn't find it either
 MAX_GAP_TARGETS = 200
+# Origin/destination FR24 reported for a flight stays usable as a route this long (a long-haul
+# flight), and only while the aircraft keeps that callsign.
+ROUTE_TTL_S = 12 * 3600.0
+MAX_ROUTES = 2000
+MAX_AIRPORT_CACHE = 5000
+ROUTE_SOURCE = "fr24"
 
 
 class LookupRefusedError(Exception):
@@ -104,6 +111,7 @@ class FR24Service:
         self.clock = clock
         self.credits_per_flight = credits_per_flight
         self.gap_fill_enabled = gap_fill
+        self.gap_fill_matched = False  # setting `sources.fr24_gap_fill_matched`
         self.bucket = TokenBucket(source.max_rate_per_s * BUDGET_FRACTION, 1.0)
         self.breaker = CircuitBreaker()
         self.meter = CreditMeter(monthly_credits)
@@ -230,7 +238,9 @@ class FR24Service:
             now = self.clock.now()
             self.last_latency_ms = (time.perf_counter() - started) * 1000
             self.breaker.success(now)
-            credits = self.credits_per_flight * max(1, len(found))
+            # Rows we couldn't parse still cost credits.
+            billed = max(1, len(found), self.source.last_rows)
+            credits = self.credits_per_flight * billed
             self.meter.settle(now, worst, credits)
             self._count(now, credits)
             self.counts[purpose] += 1
@@ -293,6 +303,7 @@ class FR24Service:
             "month": self.meter.status(now),
             "credits_per_flight": self.credits_per_flight,
             "gap_fill": self.gap_fill_enabled,
+            "gap_fill_matched": self.gap_fill_matched,
             "lookups": dict(self.counts),
         }
 
@@ -369,6 +380,90 @@ def matched_by(flights: list[FR24Flight], t: GapTarget) -> bool:
         if t.callsign and f.callsign == t.callsign.upper():
             return True
     return False
+
+
+class FR24Routes:
+    """Routes (origin → destination) that FR24 answers already carried, from on-demand lookups
+    and gap-fill. A fallback after filed FAA plans and the free route databases, and never a
+    reason to call FR24. Kept in memory and rebuilt at start from the private `fr24` cache rows;
+    like all FR24 data it's never recorded, exported or backed up."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self.routes: dict[str, Route] = {}  # "hex:ae5420" or "cs:RCH452"
+        self._airports: dict[tuple[str | None, str | None], RouteLeg | None] = {}
+
+    async def _airport(self, icao: str | None, iata: str | None) -> RouteLeg | None:
+        key = (icao, iata)
+        if key in self._airports:
+            return self._airports[key]
+        row = None
+        if icao:
+            rows = await self.db.fetchall(
+                "SELECT ident, icao, iata, name, lat, lon FROM airports "
+                "WHERE icao = ? OR ident = ? LIMIT 1",
+                (icao, icao),
+            )
+            row = rows[0] if rows else None
+        if row is None and iata:
+            rows = await self.db.fetchall(
+                "SELECT ident, icao, iata, name, lat, lon FROM airports WHERE iata = ? LIMIT 1",
+                (iata,),
+            )
+            row = rows[0] if rows else None
+        leg = None
+        if row is not None:
+            code = row["icao"] or row["ident"]
+            leg = RouteLeg(code, row["iata"], row["name"], row["lat"], row["lon"])
+        if len(self._airports) >= MAX_AIRPORT_CACHE:
+            self._airports.clear()
+        self._airports[key] = leg
+        return leg
+
+    async def learn(self, flights: list[FR24Flight], at: float) -> list[Route]:
+        """Keep the route of every flight that names both ends at airports we know."""
+        out = []
+        for f in flights:
+            if not (f.orig_icao or f.orig_iata) or not (f.dest_icao or f.dest_iata):
+                continue
+            a = await self._airport(f.orig_icao, f.orig_iata)
+            b = await self._airport(f.dest_icao, f.dest_iata)
+            if a is None or b is None or a.icao == b.icao:
+                continue
+            route = Route(f.callsign or "", (a, b), True, ROUTE_SOURCE, at)
+            keys = [f"hex:{f.hex}" if f.hex else "", f"cs:{f.callsign}" if f.callsign else ""]
+            for k in filter(None, keys):
+                self.routes.pop(k, None)  # re-insert: the dict stays oldest-first
+                self.routes[k] = route
+            out.append(route)
+        while len(self.routes) > MAX_ROUTES:
+            del self.routes[next(iter(self.routes))]
+        return out
+
+    def get(self, hex_: str, callsign: str | None, at: float) -> Route | None:
+        """The FR24 route for this aircraft at time `at`, if FR24 reported one for the flight
+        it's flying (same callsign) within the last 12 h."""
+        for key in (f"hex:{hex_}", f"cs:{callsign}" if callsign else None):
+            r = self.routes.get(key) if key else None
+            if r is None or abs(at - r.fetched_at) > ROUTE_TTL_S:
+                continue
+            if callsign and r.callsign and r.callsign != callsign:
+                continue
+            return r
+        return None
+
+    async def load(self, now: float) -> None:
+        rows = await self.db.fetchall(
+            "SELECT value, fetched_at FROM cache WHERE namespace = ? AND fetched_at >= ? "
+            "ORDER BY fetched_at",
+            (CACHE_NS, now - ROUTE_TTL_S),
+        )
+        for r in rows:
+            try:
+                flights = [FR24Flight.from_dict(d) for d in json.loads(r["value"] or "[]")]
+            except (ValueError, TypeError):
+                continue
+            await self.learn(flights, r["fetched_at"])
 
 
 def build_fr24(

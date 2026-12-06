@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.auth.deps import Ctx, CurrentUser
 from app.ingest.fr24 import FR24Service, LookupRefusedError
+from app.ingest.poller import SourcePrefs
 from app.runtime import Runtime
 from app.sources.fr24 import ATTRIBUTION, ATTRIBUTION_URL
 
@@ -39,6 +40,26 @@ async def fr24_status(ctx: Ctx, _: CurrentUser) -> dict[str, Any]:
         "status": rt.fr24.status() if rt.fr24 is not None else None,
         "attribution": _attribution(),
     }
+
+
+class FR24SettingsIn(BaseModel):
+    gap_fill_matched: bool
+
+
+@router.put("/settings")
+async def fr24_settings(body: FR24SettingsIn, ctx: Ctx, user: CurrentUser) -> dict[str, Any]:
+    """Whether gap-fill also covers aircraft that matched a filter (default: followed only).
+    Stored with the other source preferences, so it's part of backups."""
+    rt = ctx.rt()
+    svc = _service(rt)
+    prefs = SourcePrefs.model_validate(await ctx.db.get_json("sources", {}))
+    prefs = prefs.model_copy(update={"fr24_gap_fill_matched": body.gap_fill_matched})
+    await ctx.db.set_json("sources", prefs.model_dump())
+    await ctx.db.audit(
+        ctx.clock.now(), user.username, "fr24.settings", {"gap_fill_matched": body.gap_fill_matched}
+    )
+    await rt.reload_sources()
+    return svc.status()
 
 
 class LookupIn(BaseModel):

@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     flyitaly_api_key: str | None = None
     opensky_client_id: str | None = None
     opensky_client_secret: str | None = None
-    opensky_daily_credits: int = 4000  # 8000 for an active feeder
+    opensky_daily_credits: int = Field(4000, ge=1)  # 8000 for an active feeder
     # Your own receiver's aircraft.json over the LAN (readsb/ultrafeeder; dump978 for UAT).
     receiver_url: str | None = None
     receiver_uat_url: str | None = None

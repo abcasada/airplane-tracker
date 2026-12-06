@@ -179,7 +179,9 @@ async def _marks(rt: Runtime) -> list[sg.Mark]:
                 live = {**sg.to_snapshot(inputs), "callsign": snap["callsign"]}
                 inputs = sg.from_snapshot(live, _type_stats(rt, inputs.type_code))
         elif snap:
-            inputs = sg.from_snapshot(snap, _type_stats(rt, snap.get("type_code")))
+            # Snapshots can come from a restored backup: trust only what from_snapshot accepts.
+            type_code = sg.from_snapshot(snap, None).type_code
+            inputs = sg.from_snapshot(snap, _type_stats(rt, type_code))
         else:
             kind, ident = key.split(":", 1)
             inputs = await _from_datasets(rt, kind, ident, r["note"])

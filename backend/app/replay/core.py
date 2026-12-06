@@ -26,6 +26,7 @@ class Cycle:
     now: float
     facts: list[LiveFacts]
     events: list[tuple[Track, FlightEvent]] = field(default_factory=list)
+    ctx: EvalContext | None = None
 
 
 @dataclass
@@ -59,4 +60,4 @@ class Replay:
         if self.predictor is not None:
             self.predictor.update(tracks, self.places, fetched_at, self.runways)
         ctx = EvalContext(fetched_at, self._by_id, self.tz, dict(self._extras))
-        return Cycle(fetched_at, [LiveFacts(t, ctx) for t in tracks], events)
+        return Cycle(fetched_at, [LiveFacts(t, ctx) for t in tracks], events, ctx)

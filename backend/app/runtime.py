@@ -22,6 +22,7 @@ from app.enrich.routes import Route, RouteService
 from app.filters.engine import CompiledFilter
 from app.filters.exclusions import Exclusion, ExclusionIn, ExclusionRepo, is_excluded
 from app.filters.facts import EvalContext, LiveFacts
+from app.filters.filed import FiledFacts, FiledTracks, flown_keys
 from app.filters.models import (
     Condition,
     FilterDefinition,
@@ -36,6 +37,7 @@ from app.ingest.fr24 import (
     GAP_FILL_TICK_S,
     LOST_AFTER_S,
     MAX_GAP_TARGETS,
+    FR24Routes,
     GapFiller,
     GapTarget,
     LookupRefusedError,
@@ -60,6 +62,7 @@ from app.predict.arrival import Runway, runways_for
 from app.predict.engine import MIN_CYCLE_S, PredictionSettings, PredictionState, Predictor
 from app.replay.backtest import Backtester
 from app.sources.base import SourceBatch
+from app.sources.fr24 import valid_registration
 from app.sources.registry import build_sources
 from app.sources.swim import NAME as SWIM_NAME
 from app.sources.swim import normalize_acid
@@ -124,6 +127,7 @@ class Runtime:
         )
         self.fr24 = build_fr24(ctx.settings, ctx.http, ctx.clock, ctx.db)
         self.gap_filler = GapFiller()
+        self.fr24_routes = FR24Routes(ctx.db)
         # hex → (registration, callsign, last matched) for matched aircraft the free feeds lost
         self.lost_matched: dict[str, tuple[str | None, str | None, float]] = {}
         self.swim_flights = SwimFlights(ctx.db)
@@ -134,6 +138,11 @@ class Runtime:
             else None
         )
         self.matches: dict[str, list[int]] = {}  # hex → matching filter ids (last cycle)
+        # Filed flights not on ADS-B yet (PLAN.md §10.1c): pseudo id → matching filter ids.
+        self.filed_tracks = FiledTracks(
+            ctx.db, self.enricher, self.classify_track, self.swim_flights
+        )
+        self.filed_matches: dict[str, list[int]] = {}
         self.last_eval_ms = 0.0
         self.last_eval_at: float | None = None
         self._last_publish = 0.0
@@ -156,6 +165,7 @@ class Runtime:
         self.source_stats.load(await self.ctx.db.get_json("source_stats", {}))
         if self.fr24 is not None:
             await self.fr24.load()
+            await self.fr24_routes.load(self.ctx.clock.now())
         await self.reload_sources()
         if self.swim is not None:
             await self.swim_flights.load(self.ctx.clock.now())
@@ -315,6 +325,7 @@ class Runtime:
         self.poller.set_disabled(prefs.disabled)
         if self.fr24 is not None:
             self.fr24.enabled = self.fr24.name not in prefs.disabled
+            self.fr24.gap_fill_matched = prefs.fr24_gap_fill_matched
         if self.swim is not None:
             self.swim.set_enabled(SWIM_NAME not in prefs.disabled)
 
@@ -345,21 +356,22 @@ class Runtime:
             await asyncio.sleep(GAP_FILL_TICK_S)
 
     @staticmethod
-    def _free_heard(t: Track | None, now: float) -> bool:
+    def free_heard(t: Track | None, now: float) -> bool:
         """Whether a free source (anything but FR24) heard it recently."""
         return t is not None and any(
             s != "fr24" and now - ts <= LOST_AFTER_S for s, ts in t.heard_by.items()
         )
 
     async def gap_targets(self, now: float) -> list[GapTarget]:
-        """Filter candidates the free feeds lost: followed aircraft (`watch.py`), and aircraft
-        that matched a filter in the last 30 min."""
+        """Filter candidates the free feeds lost: followed aircraft (`watch.py`) and, only when
+        the `fr24_gap_fill_matched` setting is on, aircraft that matched a filter in the last
+        30 min."""
         out: list[GapTarget] = []
         watched: set[str] = set()
         for e in self.watch.entries.values():
             watched |= e.hexes
             tracks = [t for h in sorted(e.hexes) if (t := self.store.get(h)) is not None]
-            if any(self._free_heard(t, now) for t in tracks):
+            if any(self.free_heard(t, now) for t in tracks):
                 continue
             reg = e.value if e.kind == "reg" else None
             for h in sorted(e.hexes):
@@ -370,6 +382,9 @@ class Runtime:
                 reg = reg or (await self.enricher.lookup(h)).registration
             cs = max(tracks, key=lambda t: t.last_seen).callsign if tracks else None
             out.append(GapTarget(f"watch:{e.kind}:{e.value}", reg, cs))
+        if self.fr24 is None or not self.fr24.gap_fill_matched:
+            self.lost_matched.clear()
+            return out[:MAX_GAP_TARGETS]
         for hex_ in self.matches:
             t = self.store.get(hex_)
             if t is not None and (t.registration or t.callsign):
@@ -379,7 +394,7 @@ class Runtime:
         for hex_, (reg, cs, at) in list(self.lost_matched.items()):
             if now - at > FR24_FOLLOW_MATCHED_S:
                 del self.lost_matched[hex_]
-            elif hex_ not in watched and not self._free_heard(self.store.get(hex_), now):
+            elif hex_ not in watched and not self.free_heard(self.store.get(hex_), now):
                 out.append(GapTarget(f"hex:{hex_}", reg, cs))
         return out[:MAX_GAP_TARGETS]
 
@@ -393,8 +408,10 @@ class Runtime:
         due = self.gap_filler.due(await self.gap_targets(now), now)
         if not due:
             return 0
-        regs = [t.registration for t in due if t.registration]
-        css = [t.callsign for t in due if not t.registration and t.callsign]
+        # Same choice as `GapFiller.due`: the registration when FR24 accepts it, else the callsign.
+        by_reg = [t for t in due if t.registration and valid_registration(t.registration)]
+        regs = [t.registration for t in by_reg if t.registration]
+        css = [t.callsign for t in due if t.callsign and t not in by_reg]
         try:
             res = await svc.lookup(regs, css, "gap_fill")
         except LookupRefusedError as e:
@@ -407,6 +424,10 @@ class Runtime:
 
     async def ingest_fr24(self, res: LookupResult) -> int:
         batch = res.batch
+        if await self.fr24_routes.learn(res.flights, batch.fetched_at):
+            for f in res.flights:
+                if f.hex and (t := self.store.get(f.hex)) is not None:
+                    t.route = self.route_for(t)
         for o in batch.observations:
             self.watch.learn(o.hex, o.registration, batch.fetched_at)
         if batch.observations:
@@ -436,12 +457,16 @@ class Runtime:
         return self.swim_flights if self.swim is not None else None
 
     def route_for(self, t: Track) -> Route | None:
-        """A filed FAA flight plan first, then the callsign route databases."""
+        """A filed FAA flight plan first, then the free callsign route databases, then a route
+        an FR24 answer carried for this flight. An unknown free route only says "no route"."""
         if self.swim is not None:
             f = self.swim_flights.best_for(t.callsign, t.registration, t.last_seen)
             if f is not None and (route := self.swim_flights.route_for(f)) is not None:
                 return route
-        return self.routes.get(t.callsign)
+        free = self.routes.get(t.callsign)
+        if free is not None and free.known:
+            return free
+        return self.fr24_routes.get(t.hex, t.callsign, t.last_seen) or free
 
     async def reload_classifier(self) -> None:
         self.classifier = ClassifierSettings.model_validate(
@@ -542,6 +567,7 @@ class Runtime:
         self._reclassify_all()
 
     def _reclassify_all(self) -> None:
+        self.filed_tracks.forget()
         for t in self.store.values():
             self.classify_track(t)
 
@@ -643,12 +669,60 @@ class Runtime:
         self.matches = by_hex
         for hex_ in by_hex:
             self.hexdb.prioritize(hex_)
+        filed_matches, cancelled = await self.evaluate_filed(ectx, tracks)
         await self.alerts.process(
-            now, matches, ectx.places, [(LiveFacts(t, ectx), ev) for t, ev in events or []]
-        )
+            now, matches + filed_matches, ectx.places,
+            [(LiveFacts(t, ectx), ev) for t, ev in events or []], cancelled,
+        )  # fmt: skip
         self.last_eval_ms = (time.perf_counter() - started) * 1000
         self.last_eval_at = now
         self._publish_live(all_facts, now)
+
+    async def filed_facts(
+        self, ectx: EvalContext, flown: set[str] | None = None
+    ) -> list[FiledFacts]:
+        """Facts for the filed flights no live aircraft is flying (or has flown)."""
+        if self.swim is None:
+            return []
+        if flown is None:
+            flown = flown_keys(self.swim_flights, self.store.values(), ectx.now)
+        candidates = self.swim_flights.filed_candidates(ectx.now, flown)
+        return await self.filed_tracks.facts(ectx, candidates)
+
+    async def evaluate_filed(
+        self, ectx: EvalContext, tracks: list[Track]
+    ) -> tuple[list[Match], set[str]]:
+        """Filed flights for the filters that opted in, through the same compiled filters, and
+        the cancelled plans of open filed-only episodes."""
+        self.filed_matches = {}
+        if self.swim is None:
+            return [], set()
+        flown = flown_keys(self.swim_flights, tracks, ectx.now)
+        self.swim_flights.mark_seen(flown, ectx.now)
+        open_keys = {
+            ep.filed_key for ep in self.alerts.episodes.values()
+            if ep.filed_key and ep.adsb_seen_at is None
+        }  # fmt: skip
+        cancelled = {
+            k for k in open_keys
+            if (fl := self.swim_flights.flights.get(k)) is not None and fl.cancelled
+        }  # fmt: skip
+        wanted: list[tuple[FilterOut, CompiledFilter]] = []
+        for f in self.filters:
+            compiled = self.compiled.get(f.id)
+            if f.enabled and f.definition.include_filed and compiled is not None and compiled.valid:
+                wanted.append((f, compiled))
+        if not wanted:
+            return [], cancelled
+        out: list[Match] = []
+        for facts in await self.filed_facts(ectx, flown):
+            for f, compiled in wanted:
+                if compiled.matches(facts) and not is_excluded(
+                    self.exclusions, f.id, facts, ectx.now
+                ):
+                    out.append(Match(f, compiled, facts))
+                    self.filed_matches.setdefault(facts.hex, []).append(f.id)
+        return out, cancelled
 
     def _publish_live(self, all_facts: list[LiveFacts], now: float) -> None:
         if not self.broker.clients or now - self._last_publish < LIVE_PUBLISH_MIN_INTERVAL_S:

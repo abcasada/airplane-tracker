@@ -5,6 +5,18 @@ map), then this file. Deeper docs: `docs/PLAN.md` (design and history), `docs/SO
 sources and sign-ups), `docs/NTFY.md`, `docs/DEPLOY.md`. Delete or update this file when it stops
 being true.
 
+## Autonomous session 2026-12-06 (in progress, stopped at a usage limit)
+
+- **Done on `claude/integration-3`** (all backend checks pass, 265 tests; frontend check, 46 tests
+  and build clean): review fixes from PRs #5–#7 (FR24 credit charging and callsign fallback,
+  military suggestions 500), FR24 gap-fill followed-only by default plus opt-in setting, FR24
+  route fallback, "Look up on FR24" for lost followed aircraft, "any active airport/area" places
+  (-1/-2) as simple-mode defaults, simple-mode "within N min", opt-in alerts for filed flights not
+  yet on ADS-B (migration 0010), SWIM store prune/load/flush fixes, de-flaked SWIM reconnect test.
+- **Next:** wait for CI on the PR, merge, deploy (`docker compose up -d --build`, check health and
+  memory). Then finish the browser UI pass: screenshots were taken at phone and desktop widths but
+  not yet reviewed; the Sources table needs horizontal scrolling on a phone.
+
 ## Where we are
 
 Personal ADS-B alert service: polls every enabled source (adsb.fi, adsb.lol, optional FlyItalyADSB,
@@ -39,6 +51,12 @@ phone through the user's own **ntfy** server. One Docker container; PWA web UI w
     `filed_to_place`, `filed_eta_s`, …); filed plans take priority as routes. Off until the five
     `SWIM_*` env vars are set.
   - `docs/NTFY.md` now covers ntfy behind the shared tunnel and an existing ntfy server.
+- **2026-12-06 (branch `claude/filed-alerts`):** alerts for FAA-filed flights not yet on ADS-B
+  (PLAN.md §10.1c): per-filter "Also alert on filed flights not yet seen on ADS-B"
+  (`include_filed`), `filters/filed.py` (position-less facts through the same engine), field
+  `filed_only`, episodes that continue (same ntfy notification, updated in place) when the
+  aircraft appears, cancellation updates, preview/why-not/backtest support, migration 0010.
+  Mock-tested with synthetic SWIM flights only.
 - **Last verified 2026-11-17 (`claude/integration-2`):** 231 backend tests, ruff and
   `mypy --strict` clean; frontend check, 37 tests and build clean (host has no Node: run npm in
   `node:22-slim`). **None of the new UI has been looked at in a browser.**
@@ -108,7 +126,47 @@ Claude recommended these and the user adopted them for the autonomous session
 
 ## Decided without the user (revisit)
 
-(None yet. Autonomous sessions add one line per decision: what, why, how to change it.)
+(Autonomous sessions add one line per decision: what, why, how to change it.)
+
+- **FR24 "also gap-fill matched aircraft" is global only** (no place/filter cascade): it decides
+  credit spend, not what alerts. Stored in the `sources` setting (backed up with the source
+  switches). To make it per filter, add a flag to the filter definition and check it in
+  `Runtime.gap_targets`.
+- **FR24 routes last 12 h and only while the callsign matches** (`ROUTE_TTL_S` in
+  `ingest/fr24.py`), and count as source-plausible (our own position check still runs). An FR24
+  route beats an adsb.im "unknown", but never a known adsb.im route or a filed SWIM plan.
+- **No `route_source` filter field yet**: the route's source shows on the aircraft page only, to
+  stay out of `filters/` while it was being changed in parallel. Add a string field reading
+  `track.route.source` if you want to filter on it.
+- **"Any active airport/area" are place ids -1/-2** (next to `ANY_VIEWPOINT = 0`). One airport
+  (or area) is picked for the whole filter, so "arriving soon" and its ETA can't be met by two
+  different airports. Negative tests ("is no", "≠") must hold for every active airport. With no
+  active airport, "Arriving soon: no" doesn't match (unknown); change the empty-candidates branch
+  in `CompiledFilter._cond` to flip it.
+- **"Any active viewpoint" still combines values field by field** instead of picking one viewpoint
+  like -1/-2, so existing filters behave as before. Add 0 to `BOUND_PLACES` in `facts.py` to unify.
+- **Episodes stay one per filter × aircraft** (as before), not per place: an aircraft going from
+  airport A to B in one episode doesn't notify twice, and the alert keeps the first matched place.
+  Add the matched place to the key in `AlertManager.process` and the backtest's `_Side.active`.
+- **New blank filters measure notification distances from the matched airport** (else area, else
+  home), so the ETA shows in the title; templates set to "nearest active viewpoint" keep it.
+  `defaultDisplayPlace` in `simple.ts`.
+- **Simple mode "within N min" accepts only `≤`**; a tree using `<` opens in Advanced. Loosen
+  `fromTree` in `simple.ts` if wanted.
+
+- Filed-flight alerts are a per-filter switch with no global/place cascade: it changes what a
+  filter matches, not how loudly. Add a setting in `AlertingSettings` if a global default is wanted.
+- Fields a filed flight can't know are unknown, so positive tests on them fail: filters need
+  `ANY(Arriving soon, Filed to arrive here)`. The alternative (skip unknown conditions) would
+  break "one engine"; change `KNOWN_FIELDS` in `filters/filed.py` to widen what's known.
+- When the aircraft appears, the filed notification is replaced silently (`update=True`), not
+  re-alerted. To make it sound, drop `update=True` in `AlertManager._appeared`.
+- A cancelled plan updates the sent notification in place ("✖ Cancelled · …"), counted against
+  the daily ceiling. Remove the `_cancelled` call in `AlertManager.process` to end silently.
+- A flight seen on ADS-B once is never "filed, not seen" again (`FiledFlight.seen_at`), even if
+  the aircraft is lost before arriving; avoids repeat alerts for aircraft flying through coverage.
+- Filed-only notifications open the alert page (no live aircraft page yet) and have no
+  "Mute 1 day" button (the signed mute token carries a hex). "Not useful" still works.
 
 ## Suggested next work
 
