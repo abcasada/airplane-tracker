@@ -145,34 +145,36 @@ class SwimFlights:
     # ---- persistence -------------------------------------------------------------------------
 
     async def load(self, now: float) -> None:
+        # Kept by last_relevant, like prune: an old plan for a flight arriving today still counts.
         rows = await self.db.fetchall(
-            "SELECT data_json FROM swim_flights WHERE updated_at >= ? "
-            "ORDER BY updated_at DESC LIMIT ?",
-            (now - KEEP_S, MAX_FLIGHTS),
+            "SELECT data_json FROM swim_flights ORDER BY updated_at DESC LIMIT ?",
+            (MAX_FLIGHTS,),
         )
         for r in rows:
             try:
                 f = FiledFlight.from_json(json.loads(r["data_json"]))
             except (TypeError, ValueError):
                 continue
-            self._put(f)
+            if f.last_relevant >= now - KEEP_S:
+                self._put(f)
         for code in {c for f in self.flights.values() for c in (f.origin, f.destination) if c}:
             await self.airport(code)
 
     async def flush(self) -> int:
         if not self.dirty:
             return 0
+        keys = set(self.dirty)
         rows = [
             (f.key, f.acid, f.updated_at, json.dumps(f.to_json()))
-            for k in self.dirty
+            for k in keys
             if (f := self.flights.get(k)) is not None
         ]
-        self.dirty.clear()
         await self.db.executemany(
             "INSERT OR REPLACE INTO swim_flights (key, acid, updated_at, data_json) "
             "VALUES (?, ?, ?, ?)",
             rows,
         )
+        self.dirty -= keys  # only once written: a failed write is retried on the next flush
         return len(rows)
 
     async def prune(self, now: float) -> int:
@@ -180,7 +182,13 @@ class SwimFlights:
         old = [k for k, f in self.flights.items() if f.last_relevant < cutoff]
         for k in old:
             self._drop(k)
-        await self.db.execute("DELETE FROM swim_flights WHERE updated_at < ?", (cutoff,))
+        # Same rule as memory (last_relevant, not updated_at): a plan filed days ago for a flight
+        # that's still relevant must survive a restart. Rows no longer in memory go by age.
+        stale = await self.db.fetchall(
+            "SELECT key FROM swim_flights WHERE updated_at < ?", (cutoff,)
+        )
+        gone = [(r["key"],) for r in stale if r["key"] not in self.flights]
+        await self.db.executemany("DELETE FROM swim_flights WHERE key = ?", gone)
         return len(old)
 
     # ---- updates -----------------------------------------------------------------------------
