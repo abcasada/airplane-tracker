@@ -108,7 +108,18 @@ Claude recommended these and the user adopted them for the autonomous session
 
 ## Decided without the user (revisit)
 
-(None yet. Autonomous sessions add one line per decision: what, why, how to change it.)
+(Autonomous sessions add one line per decision: what, why, how to change it.)
+
+- **FR24 "also gap-fill matched aircraft" is global only** (no place/filter cascade): it decides
+  credit spend, not what alerts. Stored in the `sources` setting (backed up with the source
+  switches). To make it per filter, add a flag to the filter definition and check it in
+  `Runtime.gap_targets`.
+- **FR24 routes last 12 h and only while the callsign matches** (`ROUTE_TTL_S` in
+  `ingest/fr24.py`), and count as source-plausible (our own position check still runs). An FR24
+  route beats an adsb.im "unknown", but never a known adsb.im route or a filed SWIM plan.
+- **No `route_source` filter field yet**: the route's source shows on the aircraft page only, to
+  stay out of `filters/` while it was being changed in parallel. Add a string field reading
+  `track.route.source` if you want to filter on it.
 
 ## Suggested next work
 
