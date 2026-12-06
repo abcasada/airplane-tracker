@@ -61,6 +61,8 @@ class FilterDefinition(BaseModel):
     root: Group = Field(default_factory=Group)
     display_place_id: int | None = None
     notify: NotifySettings = Field(default_factory=NotifySettings)
+    # Also evaluate FAA-filed flights that no live source has seen yet (PLAN.md §10.1c).
+    include_filed: bool = False
 
 
 class FilterIn(BaseModel):

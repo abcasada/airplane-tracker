@@ -29,6 +29,11 @@ def _sig(secret: str, payload: str) -> str:
     return _b64(mac.digest()[:18])
 
 
+def valid(action: str, value: str) -> bool:
+    """Whether a button can carry this value (filed flights have no hex to mute)."""
+    return action in _VALUE and _VALUE[action].match(value) is not None
+
+
 def sign(secret: str, action: str, value: str, now: float) -> str:
     if action not in _VALUE or not _VALUE[action].match(value):
         raise ValueError(f"bad action {action}:{value}")

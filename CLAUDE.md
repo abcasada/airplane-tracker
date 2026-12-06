@@ -43,7 +43,7 @@ Before every commit: lint, typecheck and tests must pass for any side you touche
 - `tracks/` — in-memory per-aircraft ring buffers, derived kinematics, and take-off/landing detection (`events.py`).
 - `places/` — viewpoints (visibility: elevation angle + size-based slant range), airport targets (ICAO + runways), area targets (polygon + altitude band + schedule).
 - `predict/` — local-tangent-plane geometry, CPA/ETA, generic arrival score and runway-approach projection, two-stage (gate + numpy ensemble) prediction, confidence score.
-- `filters/` — filter expression-tree schema (pydantic), field catalog, compiler to predicates, exclusions. **One engine** serves live alerting, the dashboard live preview/funnel/"why not?", and the backtest. Never fork the evaluation logic.
+- `filters/` — filter expression-tree schema (pydantic), field catalog, compiler to predicates, exclusions, and `filed.py` (position-less facts for FAA-filed flights not yet on ADS-B, PLAN.md §10.1c). **One engine** serves live alerting, the dashboard live preview/funnel/"why not?", and the backtest. Never fork the evaluation logic.
 - `alerts/` — episode state machine (`predicted → active → ended`), episode de-duplication, opt-in suppression, shadow mode, message templates, take-off/landing notifications per filter.
 - `notify/` — `Notifier` interface; ntfy (`ntfy.py`), signed notification-button tokens (`actions.py`). Setup guide: `docs/NTFY.md`.
 - `backup.py` — export/merge-restore of places, filters, mutes, settings and overrides (never credentials).

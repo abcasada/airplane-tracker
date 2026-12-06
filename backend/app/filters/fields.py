@@ -743,6 +743,11 @@ for fd in [
              "Seconds until the FAA's estimated arrival at this airport, when the plan is filed "
              "to it. Negative = that long ago.", _filed_eta, unit="s", place=True,
              place_roles=("airport",)),
+    FieldDef("filed_only", "Filed, not on ADS-B yet", FP, "bool",
+             "True for a filed FAA flight that no live source has seen yet (only filters with "
+             "'Also alert on filed flights' see those); false for every aircraft on ADS-B. "
+             "Use it to alert only before, or only after, the aircraft shows up.",
+             lambda f, _: bool(getattr(f, "filed_only", False))),
     FieldDef("local_hour", "Time of day", TM, "number",
              "Local time as hours, e.g. 6.5 = 06:30. Use 'between' for a window.",
              lambda f, _: (d := _local_dt(f)).hour + d.minute / 60, unit="h"),

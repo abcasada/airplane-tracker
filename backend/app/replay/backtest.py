@@ -23,6 +23,7 @@ from app.filters.engine import CompiledFilter
 from app.filters.exclusions import Exclusion, is_excluded
 from app.filters.facts import LiveFacts
 from app.filters.fields import FIELDS
+from app.filters.filed import FiledFacts, filed_id, flight_of, flown_keys
 from app.filters.models import FilterDefinition
 from app.history import SightingsBook
 from app.ingest.recorder import read_batches
@@ -103,14 +104,21 @@ class BacktestEngine:
     def _day(self, now: float) -> str:
         return datetime.fromtimestamp(now, self.tz).strftime("%Y-%m-%d")
 
-    def observe(self, cycle: Cycle) -> None:
+    @property
+    def wants_filed(self) -> bool:
+        return any(side.definition.include_filed for side in self.sides.values())
+
+    def observe(self, cycle: Cycle, filed: list[FiledFacts] | None = None) -> None:
         self.batches += 1
         day = self._day(cycle.now)
         if not self.days or self.days[-1] != day:
             self.days.append(day)
         events = {t.hex: ev for t, ev in cycle.events}
         for side in self.sides.values():
-            self._evaluate(side, cycle.now, day, cycle.facts, events)
+            facts = cycle.facts
+            if filed and side.definition.include_filed:
+                facts = [*facts, *filed]
+            self._evaluate(side, cycle.now, day, facts, events)
 
     def _event_ok(self, side: _Side, now: float, ev: FlightEvent | None) -> bool:
         if ev is None:
@@ -137,6 +145,22 @@ class BacktestEngine:
             if is_excluded(self.exclusions, side.filter_id, f, self.real_now):
                 continue
             hex_ = f.hex
+            filed = isinstance(f, FiledFacts)
+            if hex_ not in side.active and not filed and side.definition.include_filed:
+                # Same as live: a filed flight's episode continues when its aircraft shows up.
+                fl = flight_of(f)
+                pseudo = filed_id(fl.key) if fl is not None else ""
+                if side.active.pop(pseudo, None) is not None:
+                    side.active[hex_] = now
+                    if (a := side.aircraft.pop(pseudo, None)) is not None:
+                        t = f.track
+                        a.update(hex=hex_, registration=t.registration or a["registration"],
+                                 type_desc=t.type_desc or a["type_desc"])  # fmt: skip
+                        if (b := side.aircraft.get(hex_)) is not None:
+                            b["episodes"] += a["episodes"]
+                        else:
+                            side.aircraft[hex_] = a
+                    continue
             if hex_ in side.active:
                 side.active[hex_] = now
                 continue
@@ -152,6 +176,7 @@ class BacktestEngine:
                 side.last_notified.get(hex_),
                 None,  # other filters aren't replayed, so cross-filter suppression can't apply
                 notified_today,
+                filed=filed,
             )
             # Same as live: a take-off in the same cycle rides on the new-episode notification.
             same_cycle = self._event_ok(side, now, events.pop(hex_, None))
@@ -310,9 +335,18 @@ class Backtester:
             )  # fmt: skip
             span = max(1.0, spec.end - spec.start)
             chunks = _chunks(rt.recorder.root, spec.start, spec.end)
+            # Filed flights (PLAN.md §10.1c): approximate, from each plan's latest state.
+            swim = rt.swim_extra() if engine.wants_filed else None
+            flown: set[str] = set()
             while chunk := await asyncio.to_thread(next, chunks, None):
                 for fetched_at, observations in chunk:
-                    engine.observe(await replay.step(fetched_at, observations))
+                    cycle = await replay.step(fetched_at, observations)
+                    filed: list[FiledFacts] = []
+                    if swim is not None and cycle.ctx is not None:
+                        flown |= flown_keys(swim, replay.store.values(), fetched_at)
+                        candidates = swim.filed_candidates(fetched_at, flown, replay=True)
+                        filed = await rt.filed_tracks.facts(cycle.ctx, candidates)
+                    engine.observe(cycle, filed)
                     job.progress = min(1.0, (fetched_at - spec.start) / span)
                     await asyncio.sleep(0)
                 job.elapsed_s = time.perf_counter() - started

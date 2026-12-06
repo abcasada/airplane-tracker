@@ -4,12 +4,15 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
+from app.alerts import format as fmt
 from app.auth.deps import Ctx, CurrentUser
 from app.context import AppContext
 from app.filters.engine import CompiledFilter, describe
 from app.filters.facts import LiveFacts, display_place
+from app.filters.filed import UNKNOWN_NOTE, FiledFacts
 from app.filters.models import FilterDefinition, FilterIn, FilterOut
 from app.filters.repo import FilterRepo
+from app.places.models import Place
 from app.replay.backtest import BacktestSpec
 from app.runtime import aircraft_summary
 
@@ -25,7 +28,8 @@ class PreviewBody(BaseModel):
 
 class ExplainBody(BaseModel):
     definition: FilterDefinition
-    hex: str = Field(max_length=10)
+    hex: str = Field("", max_length=10)
+    filed: str | None = Field(None, max_length=200)  # a filed flight's key instead of a hex
 
 
 class FlagsBody(BaseModel):
@@ -59,6 +63,21 @@ async def _reload(ctx: AppContext) -> None:
 
 def _places(ctx: AppContext) -> dict[int, Any]:
     return ctx.rt().places_by_id()
+
+
+def filed_summary(f: FiledFacts, place: Any, filter_ids: list[int]) -> dict[str, Any]:
+    """A filed flight not on ADS-B yet, for the preview and "why not?"."""
+    fl = f.flight
+    text, route = fmt.filed_texts(f, place)
+    return {
+        "key": fl.key, "id": f.hex, "callsign": fl.acid, "registration": f.get("registration"),
+        "hex": f.get("hex"), "type_code": f.get("type_code"),
+        "type_desc": f.get("type_description"), "operator": f.get("operator"),
+        "military": bool(f.get("military")), "origin": fl.origin,
+        "destination": fl.destination, "departure_time": fl.departure_time,
+        "arrival_time": fl.arrival_time, "status": fl.status, "text": text, "route": route,
+        "filters": filter_ids,
+    }  # fmt: skip
 
 
 async def _with_meta(ctx: AppContext, f: FilterOut) -> dict[str, Any]:
@@ -141,7 +160,36 @@ async def preview(body: PreviewBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
         return float(d) if d is not None else 1e9
 
     matching.sort(key=dist)
+    # Filed flights not on ADS-B yet (PLAN.md §10.1c): listed for "why not?", matched only when
+    # the filter opts in.
+    filed = await rt.filed_facts(ectx)
+    filed_matching = [
+        f for f in filed
+        if body.definition.include_filed and compiled.valid and compiled.matches(f)
+        and not (body.filter_id is not None
+                 and is_excluded(rt.exclusions, body.filter_id, f, ectx.now))
+    ]  # fmt: skip
+
+    def filed_display(f: FiledFacts) -> Place | None:
+        return display_place(display_id, f, compiled.bound_places(f)) or home
+
     return {
+        "filed_available": rt.swim is not None,
+        "filed_candidates": len(filed),
+        "filed_count": len(filed_matching),
+        "filed_matches": [
+            filed_summary(f, filed_display(f), rt.filed_matches.get(f.hex, []))
+            for f in filed_matching[:PREVIEW_LIMIT]
+        ],
+        "filed_waiting": [
+            {
+                "key": f.flight.key,
+                "callsign": f.flight.acid,
+                "type_code": f.get("type_code"),
+                "text": fmt.filed_texts(f, filed_display(f))[0],
+            }
+            for f in filed[:PREVIEW_LIMIT]
+        ],
         "summary": describe(body.definition, places),
         "errors": compiled.errors,
         "in_range": len(facts),
@@ -158,10 +206,32 @@ async def preview(body: PreviewBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
 @router.post("/explain")
 async def explain(body: ExplainBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]:
     rt = ctx.rt()
+    compiled = CompiledFilter(body.definition, rt.places_by_id())
+    if body.filed:
+        ectx = rt.eval_context()
+        filed = next((f for f in await rt.filed_facts(ectx) if f.flight.key == body.filed), None)
+        if filed is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, "That filed flight is no longer waiting to be seen"
+            )
+        place = (
+            display_place(body.definition.display_place_id, filed, compiled.bound_places(filed))
+            or rt.home()
+        )
+        note = UNKNOWN_NOTE
+        if not body.definition.include_filed:
+            note += " This filter doesn't include filed flights: turn on 'Also alert on filed "
+            note += "flights not yet seen on ADS-B'."
+        return {
+            "filed": filed_summary(filed, place, rt.filed_matches.get(filed.hex, [])),
+            "errors": compiled.errors,
+            "matches": body.definition.include_filed and compiled.matches(filed),
+            "explanation": compiled.explain(filed),
+            "note": note,
+        }
     track = rt.store.get(body.hex.lower())
     if track is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That aircraft is no longer in range")
-    compiled = CompiledFilter(body.definition, rt.places_by_id())
     facts = LiveFacts(track, rt.eval_context())
     return {
         "aircraft": aircraft_summary(facts, rt.home(), rt.matches.get(track.hex, [])),
