@@ -1,6 +1,7 @@
 """Flightradar24 (paid): parsing, credit cap, cache, gap-fill planning. All HTTP is mocked and
 every payload is synthetic."""
 
+import gzip
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,17 +13,22 @@ import respx
 
 from app.clock import FakeClock
 from app.db import Database
+from app.enrich.routes import Route, RouteLeg
+from app.filters.facts import LiveFacts
 from app.ingest.credits import CreditMeter, month_bounds, month_key
 from app.ingest.fr24 import (
     GAP_FILL_INTERVAL_S,
+    ROUTE_TTL_S,
+    FR24Routes,
     FR24Service,
     GapFiller,
     GapTarget,
     LookupRefusedError,
     matched_by,
 )
+from app.ingest.planner import QueryCircle
 from app.main import create_app
-from app.sources.base import Observation
+from app.sources.base import Observation, SourceBatch
 from app.sources.fr24 import POSITIONS_URL, USAGE_URL, FR24Source, parse_positions
 from tests.conftest import Harness, make_settings
 
@@ -407,3 +413,122 @@ async def test_gap_fill_follows_recently_matched_aircraft_for_a_while(fr24_app: 
     assert route.call_count == 2
     h.clock.advance(1800)
     assert await rt.gap_targets(h.clock.now()) == [] and rt.lost_matched == {}
+
+
+# ---- routes carried by FR24 answers ------------------------------------------------------------
+
+AIRPORTS = [
+    ("KDOV", "KDOV", "DOV", "Dover AFB", 39.13, -75.47),
+    ("KSLN", "KSLN", "SLN", "Salina Regional", 38.79, -97.65),
+    ("KDEN", "KDEN", "DEN", "Denver Intl", 39.86, -104.67),
+    ("KICT", "KICT", "ICT", "Wichita Eisenhower", 37.65, -97.43),
+]
+
+
+async def add_airports(db: Database) -> None:
+    await db.executemany(
+        "INSERT INTO airports(ident, icao, iata, name, type, lat, lon) "
+        "VALUES (?, ?, ?, ?, 'large_airport', ?, ?)",
+        AIRPORTS,
+    )
+
+
+@respx.mock
+async def test_fr24_route_is_a_fallback_after_swim_and_free_routes(
+    fr24_app: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = fr24_app
+    rt = h.ctx.rt()
+    await add_airports(h.ctx.db)
+    positions = respx.get(POSITIONS_URL).mock(
+        side_effect=lambda _req: httpx.Response(
+            200, json={"data": [flight(timestamp=iso(h.clock.now() - 2))]}
+        )
+    )
+    now = h.clock.now()
+    obs = Observation(
+        hex="ae5420", source="adsb.fi", seen_at=now, pos_time=now, lat=38.9, lon=-97.0,
+        alt_baro_ft=9000, gs_kt=300, track_deg=270, callsign="RCH452",
+    )  # fmt: skip
+    await rt.ingest(SourceBatch("adsb.fi", now, [obs]))
+    t = rt.store.get("ae5420")
+    assert t is not None and t.route is None
+    assert positions.call_count == 0  # a missing route is never a reason to ask FR24
+    # adsb.im doesn't know the callsign: an unknown route, until FR24 reports one.
+    rt.routes.routes["RCH452"] = Route("RCH452", (), None, "adsb.im", now)
+    assert rt.route_for(t) is rt.routes.routes["RCH452"]
+    r = await h.client.post("/api/fr24/lookup", json={"hex": "ae5420"})
+    assert r.status_code == 200 and positions.call_count == 1
+    assert t.route is not None and t.route.source == "fr24" and t.route.known
+    detail = (await h.client.get("/api/aircraft/ae5420")).json()
+    assert detail["route"]["source"] == "fr24"
+    assert (detail["route"]["origin"], detail["route"]["destination"]) == ("KDOV", "KSLN")
+    facts = LiveFacts(t, rt.eval_context())
+    assert facts.get("route_known") is True and facts.get("route_destination") == "KSLN"
+
+    # A free route database that knows the callsign comes first.
+    legs = tuple(RouteLeg(c, i, n, la, lo) for c, _, i, n, la, lo in AIRPORTS[2:])
+    rt.routes.routes["RCH452"] = Route("RCH452", legs, True, "adsb.im", now)
+    assert (route := rt.route_for(t)) is not None and route.source == "adsb.im"
+    # A filed FAA plan comes before both.
+    swim_route = Route("RCH452", legs, True, "faa-swim", now)
+    monkeypatch.setattr(rt, "swim", object())
+    monkeypatch.setattr(rt.swim_flights, "best_for", lambda *_a: object())
+    monkeypatch.setattr(rt.swim_flights, "route_for", lambda _f: swim_route)
+    assert rt.route_for(t) is swim_route
+    monkeypatch.undo()
+    del rt.routes.routes["RCH452"]
+    assert (route := rt.route_for(t)) is not None and route.source == "fr24"
+
+    # Only for the flight FR24 reported: not after a callsign change, not 12 h later.
+    t.callsign = "RCH999"
+    assert rt.route_for(t) is None
+    t.callsign = "RCH452"
+    assert rt.fr24_routes.get("ae5420", "RCH452", now + ROUTE_TTL_S + 60) is None
+    # Rebuilt from the private cache after a restart, without asking FR24 again.
+    fresh = FR24Routes(h.ctx.db)
+    await fresh.load(h.clock.now())
+    assert (route := fresh.get("ae5420", "RCH452", now)) is not None and route.source == "fr24"
+    assert positions.call_count == 1
+
+
+@respx.mock
+async def test_fr24_routes_from_gap_fill_never_leave_the_box(fr24_app: Harness) -> None:
+    h = fr24_app
+    rt = h.ctx.rt()
+    await add_airports(h.ctx.db)
+    await h.ctx.db.execute(
+        "INSERT INTO aircraft_db(icao, reg, type_code) VALUES ('ae5420', '05-5140', 'C17')"
+    )
+    body = {
+        "name": "Follow",
+        "definition": {"root": {"mode": "all", "children": [
+            {"type": "cond", "id": "a", "field": "registration", "op": "eq", "value": "05-5140"},
+        ]}},
+    }  # fmt: skip
+    assert (await h.client.post("/api/filters", json=body)).status_code == 201
+    respx.get(POSITIONS_URL).mock(
+        side_effect=lambda _req: httpx.Response(
+            200, json={"data": [flight(timestamp=iso(h.clock.now() - 2))]}
+        )
+    )
+    h.clock.advance(120)
+    assert await rt.fr24_gap_fill() == 1
+    t = rt.store.get("ae5420")
+    assert t is not None and t.route is not None and t.route.source == "fr24"
+    # A free source hears it again: recorded, but without anything FR24 reported.
+    now = h.clock.now()
+    obs = Observation(hex="ae5420", source="adsb.fi", seen_at=now, pos_time=now, lat=38.9,
+                      lon=-97.0, alt_baro_ft=9000, callsign="RCH452")  # fmt: skip
+    circle = QueryCircle("x", 38.9, -97.0, 50, 5, "inner")
+    await rt.on_batch(SourceBatch("adsb.fi", now, [obs]), circle)
+    assert t.route is not None and t.route.source == "fr24"
+    recordings = list(rt.recorder.root.rglob("*.gz"))
+    assert recordings
+    for path in recordings:
+        text = gzip.decompress(path.read_bytes()).decode()
+        assert "KSLN" not in text and "KDOV" not in text and "fr24" not in text
+    export = (await h.client.get("/api/backup")).text
+    assert "KSLN" not in export and "KDOV" not in export
+    filters_export = (await h.client.get("/api/filters/export")).text
+    assert "KSLN" not in filters_export

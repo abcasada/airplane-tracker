@@ -36,6 +36,7 @@ from app.ingest.fr24 import (
     GAP_FILL_TICK_S,
     LOST_AFTER_S,
     MAX_GAP_TARGETS,
+    FR24Routes,
     GapFiller,
     GapTarget,
     LookupRefusedError,
@@ -124,6 +125,7 @@ class Runtime:
         )
         self.fr24 = build_fr24(ctx.settings, ctx.http, ctx.clock, ctx.db)
         self.gap_filler = GapFiller()
+        self.fr24_routes = FR24Routes(ctx.db)
         # hex → (registration, callsign, last matched) for matched aircraft the free feeds lost
         self.lost_matched: dict[str, tuple[str | None, str | None, float]] = {}
         self.swim_flights = SwimFlights(ctx.db)
@@ -156,6 +158,7 @@ class Runtime:
         self.source_stats.load(await self.ctx.db.get_json("source_stats", {}))
         if self.fr24 is not None:
             await self.fr24.load()
+            await self.fr24_routes.load(self.ctx.clock.now())
         await self.reload_sources()
         if self.swim is not None:
             await self.swim_flights.load(self.ctx.clock.now())
@@ -412,6 +415,10 @@ class Runtime:
 
     async def ingest_fr24(self, res: LookupResult) -> int:
         batch = res.batch
+        if await self.fr24_routes.learn(res.flights, batch.fetched_at):
+            for f in res.flights:
+                if f.hex and (t := self.store.get(f.hex)) is not None:
+                    t.route = self.route_for(t)
         for o in batch.observations:
             self.watch.learn(o.hex, o.registration, batch.fetched_at)
         if batch.observations:
@@ -441,12 +448,16 @@ class Runtime:
         return self.swim_flights if self.swim is not None else None
 
     def route_for(self, t: Track) -> Route | None:
-        """A filed FAA flight plan first, then the callsign route databases."""
+        """A filed FAA flight plan first, then the free callsign route databases, then a route
+        an FR24 answer carried for this flight. An unknown free route only says "no route"."""
         if self.swim is not None:
             f = self.swim_flights.best_for(t.callsign, t.registration, t.last_seen)
             if f is not None and (route := self.swim_flights.route_for(f)) is not None:
                 return route
-        return self.routes.get(t.callsign)
+        free = self.routes.get(t.callsign)
+        if free is not None and free.known:
+            return free
+        return self.fr24_routes.get(t.hex, t.callsign, t.last_seen) or free
 
     async def reload_classifier(self) -> None:
         self.classifier = ClassifierSettings.model_validate(

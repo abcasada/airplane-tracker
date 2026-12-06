@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app import USER_AGENT, __version__
 from app.auth.deps import Ctx, CurrentUser
 from app.enrich.photos import planespotters_photo
+from app.enrich.routes import fit_route
 from app.filters.facts import LiveFacts
 from app.filters.fields import FIELDS
 from app.ingest.poller import SourcePrefs
@@ -54,8 +55,16 @@ async def aircraft_detail(hex_: str, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
     info = track.info
     pa = info.plane_alert if info else None
     cls = track.classification
+    route = None
+    if track.route and (fit := fit_route(track.route, track.lat, track.lon)) is not None:
+        # source: faa-swim (filed plan), adsb.im, or fr24 (carried by an FR24 answer)
+        route = {
+            "origin": fit.origin, "destination": fit.destination, "plausible": fit.plausible,
+            "source": track.route.source,
+        }  # fmt: skip
     return {
         "summary": aircraft_summary(facts, rt.home(), rt.matches.get(track.hex, [])),
+        "route": route,
         "facts": general,
         "places": per_place,
         "military_reasons": list(cls.reasons) if cls else [],

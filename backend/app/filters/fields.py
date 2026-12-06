@@ -692,7 +692,8 @@ for fd in [
              "Rough seconds until it reaches the airport, allowing for maneuvering onto final.",
              _pred("eta_s", "arrival"), unit="s", place=True, place_roles=("airport",)),
     FieldDef("route_known", "Route known", RT, "bool",
-             "A route database (adsb.im) knows this callsign's route.",
+             "A route is known: a filed FAA plan, a route database (adsb.im), or else the route "
+             "a Flightradar24 lookup reported for this flight.",
              lambda f, _: f.track.route.known if f.track.route else None),
     FieldDef("route_origin", "Claimed origin", RT, "string",
              "ICAO code of the leg's departure airport, e.g. KDEN.", _route_value("origin"),

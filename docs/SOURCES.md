@@ -176,12 +176,14 @@ stops cleanly at the cap. Responses are cached and never exported or committed.
   5 min while found, backing off to 6 h when not; paced to an even share of the month). A Sources
   report checkbox (default off) extends gap-fill to aircraft that matched a filter in the last
   30 min. Cap enforced per calendar month (UTC); the Sources report shows credits used vs cap,
-  has the on/off switch, and can fetch FR24's own 30-day count from `/api/usage`. Credits per
+  has the on/off switch, and can fetch FR24's own 30-day count from `/api/usage`. Origin and
+  destination in those answers become the aircraft's route (source "fr24") when no filed plan or
+  free route database knows the flight; FR24 is never asked just for a route. Credits per
   flight are an estimate (`FR24_CREDITS_PER_FLIGHT`, default 8) until that count calibrates it.
   Design: `docs/PLAN.md` §3.4.
 - **Terms:** FR24 API data is for the subscriber's own use. The app credits Flightradar24 (with a
-  link) wherever its data shows, never records, exports or commits it, and keeps only a short-lived
-  private cache.
+  link) wherever its data shows, never records, exports or commits it (routes included), and keeps
+  only a short-lived private cache.
 - **Your part:** subscribe to Explorer at fr24api.flightradar24.com → `FR24_API_KEY` (the SDK's
   name `FR24_API_TOKEN` works too); optionally `FR24_MONTHLY_CREDITS` (default 20,000),
   `FR24_GAP_FILL=false` for on-demand lookups only. Then check "Check FR24's own count" after a
