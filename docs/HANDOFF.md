@@ -5,6 +5,18 @@ map), then this file. Deeper docs: `docs/PLAN.md` (design and history), `docs/SO
 sources and sign-ups), `docs/NTFY.md`, `docs/DEPLOY.md`. Delete or update this file when it stops
 being true.
 
+## Autonomous session 2026-12-06 (in progress, stopped at a usage limit)
+
+- **Done on `claude/integration-3`** (all backend checks pass, 265 tests; frontend check, 46 tests
+  and build clean): review fixes from PRs #5–#7 (FR24 credit charging and callsign fallback,
+  military suggestions 500), FR24 gap-fill followed-only by default plus opt-in setting, FR24
+  route fallback, "Look up on FR24" for lost followed aircraft, "any active airport/area" places
+  (-1/-2) as simple-mode defaults, simple-mode "within N min", opt-in alerts for filed flights not
+  yet on ADS-B (migration 0010), SWIM store prune/load/flush fixes, de-flaked SWIM reconnect test.
+- **Next:** wait for CI on the PR, merge, deploy (`docker compose up -d --build`, check health and
+  memory). Then finish the browser UI pass: screenshots were taken at phone and desktop widths but
+  not yet reviewed; the Sources table needs horizontal scrolling on a phone.
+
 ## Where we are
 
 Personal ADS-B alert service: polls every enabled source (adsb.fi, adsb.lol, optional FlyItalyADSB,
