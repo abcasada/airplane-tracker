@@ -132,8 +132,9 @@ async def test_followed_aircraft_is_found_anywhere_and_notifies(authed: Harness)
     found = next(e for e in status if e["value"] == "N628TS")
     assert found["filters"] == ["Followed aircraft"] and found["hexes"] == ["a835af"]
     assert found["live"]["near"] == "8 nm NW of Dover Air Force Base (KDOV)"
+    assert found["lost"] is False and found["live"]["sources"] == ["adsb.fi"]
     missing = next(e for e in status if e["value"] == "N999ZZ")
-    assert missing["resolved"] is False and missing["live"] is None
+    assert missing["resolved"] is False and missing["live"] is None and missing["lost"] is True
 
 
 @respx.mock

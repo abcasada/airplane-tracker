@@ -375,6 +375,8 @@ export interface WatchEntry {
   filters: string[]
   last_seen: number | null
   resolved: boolean
+  // No free source heard it in the last 90 s (an FR24 position alone doesn't count).
+  lost: boolean
   live: {
     hex: string
     callsign: string | null
@@ -383,5 +385,6 @@ export interface WatchEntry {
     gs_kt: number | null
     near: string | null
     seen_s: number
+    sources: string[]
   } | null
 }
