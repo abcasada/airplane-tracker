@@ -89,15 +89,26 @@ First-run setup, then ntfy connection and test · API keys: FlyItalyADSB, OpenSk
 subscription · FAA SWIM registration (TFMS → TFMData, see `docs/SOURCES.md`) · receiver hardware
 and feeder accounts · airplanes.live access (403 to us; feeding it or emailing them is the way in).
 
-## Open questions for the user
+## User answers (2026-12-06)
 
-- FR24 gap-fill: also for aircraft that matched a filter (can be costly with broad filters), or
-  only followed aircraft? Should FR24 route data become filter fields? Add "Look up on FR24" to
-  the watch status for lost followed aircraft?
-- Simple mode: a "within N min" lead time per filter (needs a filter-level setting in the cascade)?
-  An "any active airport/area" place option (needs a new engine sentinel next to `ANY_VIEWPOINT`)?
-- SWIM: alerts for filed flights not yet in ADS-B range ("C-17 filed into the airport at 14:20")?
-  Filters only see tracked aircraft today, so this needs a design decision.
+Claude recommended these and the user adopted them for the autonomous session
+(`docs/ORCHESTRATION.md`):
+
+1. FR24 gap-fill: followed aircraft only by default. Add a setting, default off, to also cover
+   aircraft that matched a filter.
+2. FR24 route data: use it as a route fallback after SWIM and the free route databases. Add
+   "Look up on FR24" to the watch status for followed aircraft that are lost.
+3. Simple mode: add an optional "within N min" to "Arriving soon" and "Inside or entering soon".
+   Write it as an extra ETA condition next to the predicted field, so the confidence gate stays.
+4. Add a generic "any active airport" / "any active area" place choice in the engine, next to
+   `ANY_VIEWPOINT`, and make it the simple-mode default.
+5. Design alerts for filed flights that aren't in ADS-B range yet ("C-17 filed into the airport at
+   14:20"). Make it an opt-in per filter, through the same single engine. Write the design in
+   PLAN.md, then build it.
+
+## Decided without the user (revisit)
+
+(None yet. Autonomous sessions add one line per decision: what, why, how to change it.)
 
 ## Suggested next work
 
