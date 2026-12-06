@@ -23,6 +23,7 @@ from app.clock import Clock
 from app.db import Database
 from app.filters.engine import CompiledFilter
 from app.filters.facts import LiveFacts, display_place
+from app.filters.filed import FiledFacts, flight_of
 from app.filters.models import FilterOut, NotifySettings, QuietHours
 from app.notify.base import Notifier, NotifyError, OutgoingNotification
 from app.places.models import Place
@@ -45,6 +46,7 @@ DISPLAY_FACTS = [
     ("operator", None), ("military", None), ("military_score", None), ("altitude_ft", None),
     ("ground_speed_kt", None), ("vertical_rate_fpm", None), ("squawk", None),
     ("plane_alert_category", None), ("sources", None), ("seen_by_my_receiver", None),
+    ("filed_only", None),
 ]  # fmt: skip
 
 
@@ -74,6 +76,9 @@ class Episode:
     closest_at: float | None
     touched_at: float
     filter: FilterOut | None = None  # latest definition; None for episodes loaded at startup
+    filed_key: str | None = None  # the SWIM flight it's about (PLAN.md §10.1c)
+    adsb_seen_at: float | None = None  # None while it's only a filed flight
+    notified: bool = False
 
 
 @dataclass
@@ -115,16 +120,20 @@ def suppression_reason(
     last_notified_by_any: float | None,
     notified_today_by_filter: int,
     event: EventKind | None = None,
+    filed: bool = False,
 ) -> str | None:
     """Why a new episode (or, with `event`, a take-off/landing) should not notify, or None.
     Every rule here is opt-in.
+
+    A filed flight not on ADS-B yet (`filed`) is a new match even when "starts matching" is
+    off: the filter's "also alert on filed flights" asked for it.
 
     Pure, so live alerting and the backtest apply exactly the same rules."""
     if mode != "live":
         return "shadow mode"
     if not n.enabled:
         return "notifications off for this filter"
-    if event is None and not n.on_match:
+    if event is None and not n.on_match and not filed:
         return "this filter only notifies on take-off/landing"
     if event is not None and not (n.on_takeoff if event == "takeoff" else n.on_landing):
         return f"{event} notifications off for this filter"
@@ -173,13 +182,16 @@ class AlertManager:
     async def load(self) -> None:
         self.settings = AlertingSettings.model_validate(await self.db.get_json("alerting", {}))
         rows = await self.db.fetchall(
-            "SELECT id, filter_id, hex, started_at, last_matched_at, closest_nm, closest_at "
+            "SELECT id, filter_id, hex, started_at, last_matched_at, closest_nm, closest_at, "
+            "filed_key, adsb_seen_at, notified "
             "FROM alerts WHERE state = 'active' AND filter_id IS NOT NULL"
         )
         self.episodes = {
             (r["filter_id"], r["hex"]): Episode(
                 r["id"], r["filter_id"], r["hex"], r["started_at"], r["last_matched_at"],
                 r["closest_nm"], r["closest_at"], r["last_matched_at"],
+                filed_key=r["filed_key"], adsb_seen_at=r["adsb_seen_at"],
+                notified=bool(r["notified"]),
             )
             for r in rows
         }  # fmt: skip
@@ -197,22 +209,41 @@ class AlertManager:
         matches: list[Match],
         places: dict[int, Place],
         events: list[tuple[LiveFacts, FlightEvent]] | None = None,
+        cancelled: set[str] | None = None,
     ) -> list[int]:
         """Update episodes for this evaluation cycle and send notifications for new episodes and
-        take-offs/landings. Returns ids of newly created alerts."""
+        take-offs/landings. Returns ids of newly created alerts.
+
+        Filed flights not on ADS-B yet (`FiledFacts`) open episodes like any aircraft. When a
+        live aircraft flying that plan matches the same filter, the episode continues under its
+        hex and the notification is replaced in place. `cancelled`: SWIM flight keys whose plan
+        was cancelled; their filed-only episodes end now."""
         seen: dict[tuple[int, str], Match] = {}
         new_by_hex: dict[str, list[tuple[Match, int]]] = defaultdict(list)
+        appeared: dict[str, list[tuple[Episode, str, Match]]] = defaultdict(list)
         for m in matches:
             key = (m.filter.id, m.facts.hex)
+            flight = flight_of(m.facts)
+            filed_only = isinstance(m.facts, FiledFacts)
+            ep = self.episodes.get(key)
+            if ep is None and flight is not None:
+                ep = self._filed_episode(m.filter.id, flight.key, filed_only)
+                if ep is not None and filed_only:
+                    key = (ep.filter_id, ep.hex)
+                elif ep is not None:  # the filed flight is on ADS-B now: same episode
+                    old_hex = ep.hex
+                    del self.episodes[(ep.filter_id, ep.hex)]
+                    ep.hex, ep.adsb_seen_at = m.facts.hex, now
+                    self.episodes[key] = ep
+                    appeared[m.facts.hex].append((ep, old_hex, m))
             seen[key] = m
             place = display_place(m.filter.definition.display_place_id, m.facts)
             dist = fmt.distance_for(m.facts, place)
-            ep = self.episodes.get(key)
             if ep is None:
                 alert_id = await self._create_alert(m, place, now, dist)
                 self.episodes[key] = Episode(
                     alert_id, m.filter.id, m.facts.hex, now, now, dist, now if dist else None,
-                    now, m.filter,
+                    now, m.filter, flight.key if flight else None, None if filed_only else now,
                 )  # fmt: skip
                 new_by_hex[m.facts.hex].append((m, alert_id))
                 continue
@@ -223,17 +254,27 @@ class AlertManager:
             if now - ep.touched_at >= DB_TOUCH_INTERVAL_S:
                 await self._touch(ep)
 
+        gone = cancelled or set()
         for key, ep in list(self.episodes.items()):
-            if key not in seen and now - ep.last_matched_at >= self.settings.episode_end_after_s:
+            called_off = ep.adsb_seen_at is None and ep.filed_key in gone
+            if called_off or (
+                key not in seen and now - ep.last_matched_at >= self.settings.episode_end_after_s
+            ):
                 await self.db.execute(
                     "UPDATE alerts SET state = 'ended', ended_at = ?, last_matched_at = ?, "
                     "closest_nm = ?, closest_at = ? WHERE id = ?",
                     (now, ep.last_matched_at, ep.closest_nm, ep.closest_at, ep.alert_id),
                 )
                 del self.episodes[key]
+                if called_off and (sent := self.sent.get(ep.hex)) and sent.lead == key:
+                    await self._cancelled(sent, now)
+        moved = {old: self.sent.pop(old, None) for group in appeared.values()
+                 for _, old, _ in group}  # fmt: skip
         for hex_, sent in list(self.sent.items()):
             if sent.lead not in self.episodes:
                 del self.sent[hex_]
+        for hex_, group in appeared.items():
+            await self._appeared(hex_, group, moved, now)
 
         event_by_hex = {f.hex: (f, ev) for f, ev in events or []}
         created: list[int] = []
@@ -299,17 +340,26 @@ class AlertManager:
         if cls is not None:
             facts["_military_reasons"] = list(cls.reasons)
         facts["_position"] = [t.lat, t.lon] if t.has_position else None
+        flight = flight_of(m.facts)
+        filed_only = isinstance(m.facts, FiledFacts)
+        if flight is not None:
+            facts["_filed"] = {
+                "acid": flight.acid, "origin": flight.origin, "destination": flight.destination,
+                "aircraft_type": flight.aircraft_type, "departure_time": flight.departure_time,
+                "arrival_time": flight.arrival_time, "status": flight.status,
+            }  # fmt: skip
         photo = pa.images[0] if pa and pa.images else None
         return await self.db.insert(
             "INSERT INTO alerts(filter_id, filter_version_id, filter_name, mode, hex, callsign, "
             "registration, type_code, type_desc, military, place_id, state, started_at, "
-            "last_matched_at, closest_nm, closest_at, facts, photo_url) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)",
+            "last_matched_at, closest_nm, closest_at, facts, photo_url, filed_key, adsb_seen_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                m.filter.id, m.filter.version_id, m.filter.name, m.filter.mode, t.hex, t.callsign,
-                t.registration, t.type_code, t.type_desc, int(bool(cls and cls.military)),
-                place.id if place else None, now, now, dist, now if dist is not None else None,
-                json.dumps(facts), photo,
+                m.filter.id, m.filter.version_id, m.filter.name, m.filter.mode, m.facts.hex,
+                t.callsign, t.registration, t.type_code, t.type_desc,
+                int(bool(cls and cls.military)), place.id if place else None, now, now, dist,
+                now if dist is not None else None, json.dumps(facts), photo,
+                flight.key if flight else None, None if filed_only else now,
             ),
         )  # fmt: skip
 
@@ -338,7 +388,10 @@ class AlertManager:
                 (m.filter.id, local_day_start(now, self.tz)),
             )
             today = int(row[0]) if row else 0
-        return suppression_reason(m.filter.mode, n, g, now, self.tz, last_filter, last_any, today)
+        return suppression_reason(
+            m.filter.mode, n, g, now, self.tz, last_filter, last_any, today,
+            filed=isinstance(m.facts, FiledFacts),
+        )  # fmt: skip
 
     async def sent_today(self, now: float) -> int:
         start = now - (now % 86400)  # UTC day
@@ -401,6 +454,9 @@ class AlertManager:
         if error:
             log.warning("notification failed: %s", error)
         else:
+            for ep in self.episodes.values():
+                if ep.alert_id in out.alert_ids:
+                    ep.notified = True
             names = tuple(m.filter.name for m, _ in sendable)
             self.sent[hex_] = Sent((lead.filter.id, hex_), out, names, now)
         return announce_event
@@ -429,6 +485,9 @@ class AlertManager:
         pa = track.info.plane_alert if track.info else None
         image = pa.images[0] if n.include_photo and pa and pa.images else None
         eta = fmt.eta_seconds(facts, place) if event is None else None
+        # A filed flight has no aircraft page yet: open its alert instead.
+        filed = isinstance(facts, FiledFacts) and alert_ids
+        page = f"alerts/{alert_ids[0]}" if filed else f"aircraft/{facts.hex}"
         return OutgoingNotification(
             hex=facts.hex,
             title=title,
@@ -437,11 +496,88 @@ class AlertManager:
             priority=n.priority,
             alarm_stream=any(f.definition.notify.alarm_stream for f in filters),
             image=image,
-            click_url=f"{self.public_url}/#/aircraft/{facts.hex}" if self.public_url else None,
+            click_url=f"{self.public_url}/#/{page}" if self.public_url else None,
             military=bool(track.classification and track.classification.military),
             alert_ids=alert_ids,
             eta_at=now + eta if eta is not None and eta > 0 else None,
+            # Keep replacing a filed flight's notification once its aircraft is on ADS-B.
+            sequence=showing.out.sequence if (showing := self.sent.get(facts.hex)) else None,
         )
+
+    def _filed_episode(self, filter_id: int, flight_key: str, filed_only: bool) -> Episode | None:
+        """The open episode of this filter about this filed flight. A live aircraft only takes
+        over one that hasn't had an aircraft yet."""
+        for ep in self.episodes.values():
+            if ep.filter_id != filter_id or ep.filed_key != flight_key:
+                continue
+            if filed_only or ep.adsb_seen_at is None:
+                return ep
+        return None
+
+    async def _appeared(
+        self,
+        hex_: str,
+        items: list[tuple[Episode, str, Match]],
+        moved: dict[str, Sent | None],
+        now: float,
+    ) -> None:
+        """Filed episodes whose aircraft is on ADS-B now: record it and, if the filed
+        notification went out, replace it in place with the live one (silently)."""
+        for ep, _, m in items:
+            t = m.facts.track
+            cls = t.classification
+            await self.db.execute(
+                "UPDATE alerts SET hex = ?, callsign = coalesce(?, callsign), "
+                "registration = coalesce(?, registration), type_code = coalesce(?, type_code), "
+                "type_desc = coalesce(?, type_desc), military = max(military, ?), "
+                "adsb_seen_at = ? WHERE id = ?",
+                (hex_, t.callsign, t.registration, t.type_code, t.type_desc,
+                 int(bool(cls and cls.military)), now, ep.alert_id),
+            )  # fmt: skip
+        shown = [(ep, old, m) for ep, old, m in items if ep.notified]
+        if not shown:
+            return
+        if await self.sent_today(now) >= self.settings.daily_ceiling:
+            self.ceiling_hit_at = now
+            log.warning("daily notification ceiling reached; not updating a filed alert")
+            return
+        shown.sort(key=lambda x: -PRIORITY_RANK[x[2].filter.definition.notify.priority])
+        lead_ep, old_hex, lead = shown[0]
+        previous = moved.get(old_hex)
+        sequence = previous.out.tag if previous else f"aircraft-{old_hex}"
+        filters = [m.filter for _, _, m in shown]
+        ids = tuple(ep.alert_id for ep, _, _ in shown)
+        out = replace(
+            self._build(lead.filter, lead.facts, filters, ids, now),
+            sequence=sequence, update=True,
+        )  # fmt: skip
+        error = await self._send(out)
+        await self._record(out, "appeared", now, error)
+        if error:
+            log.warning("filed alert update failed: %s", error)
+            return
+        for alert_id in ids:
+            await self.db.execute(
+                "UPDATE alerts SET title = ?, message = ? WHERE id = ?",
+                (out.title, out.message, alert_id),
+            )
+        names = tuple(f.name for f in filters)
+        self.sent[hex_] = Sent((lead_ep.filter_id, hex_), out, names, now)
+
+    async def _cancelled(self, sent: Sent, now: float) -> None:
+        """The plan behind a filed alert was cancelled: say so on the notification, in place."""
+        if await self.sent_today(now) >= self.settings.daily_ceiling:
+            self.ceiling_hit_at = now
+            return
+        out = replace(
+            sent.out, title=f"✖ Cancelled · {sent.out.title}"[:200],
+            message=f"The FAA flight plan was cancelled.\n{sent.out.message}"[:1000],
+            eta_at=None, update=True,
+        )  # fmt: skip
+        error = await self._send(out)
+        await self._record(out, "cancelled", now, error)
+        if error:
+            log.warning("cancellation update failed: %s", error)
 
     async def _notify_event(self, facts: LiveFacts, event: FlightEvent, now: float) -> None:
         """A take-off or landing by an aircraft that's in an episode of filters asking for it."""

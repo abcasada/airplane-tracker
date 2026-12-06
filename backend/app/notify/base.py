@@ -19,11 +19,13 @@ class OutgoingNotification:
     eta_at: float | None = None  # epoch seconds; shown as a live countdown
     update: bool = False  # in-place refresh of a notification already showing: don't re-alert
     actions: bool = True
+    # Replace this earlier notification instead (a filed flight's, once the aircraft appears).
+    sequence: str | None = None
 
     @property
     def tag(self) -> str:
         # One notification per aircraft: later alerts for it replace this one in place.
-        return f"aircraft-{self.hex}"
+        return self.sequence or f"aircraft-{self.hex}"
 
 
 class NotifyError(Exception):

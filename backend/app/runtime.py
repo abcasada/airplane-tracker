@@ -22,6 +22,7 @@ from app.enrich.routes import Route, RouteService
 from app.filters.engine import CompiledFilter
 from app.filters.exclusions import Exclusion, ExclusionIn, ExclusionRepo, is_excluded
 from app.filters.facts import EvalContext, LiveFacts
+from app.filters.filed import FiledFacts, FiledTracks, flown_keys
 from app.filters.models import (
     Condition,
     FilterDefinition,
@@ -134,6 +135,11 @@ class Runtime:
             else None
         )
         self.matches: dict[str, list[int]] = {}  # hex → matching filter ids (last cycle)
+        # Filed flights not on ADS-B yet (PLAN.md §10.1c): pseudo id → matching filter ids.
+        self.filed_tracks = FiledTracks(
+            ctx.db, self.enricher, self.classify_track, self.swim_flights
+        )
+        self.filed_matches: dict[str, list[int]] = {}
         self.last_eval_ms = 0.0
         self.last_eval_at: float | None = None
         self._last_publish = 0.0
@@ -542,6 +548,7 @@ class Runtime:
         self._reclassify_all()
 
     def _reclassify_all(self) -> None:
+        self.filed_tracks.forget()
         for t in self.store.values():
             self.classify_track(t)
 
@@ -643,12 +650,60 @@ class Runtime:
         self.matches = by_hex
         for hex_ in by_hex:
             self.hexdb.prioritize(hex_)
+        filed_matches, cancelled = await self.evaluate_filed(ectx, tracks)
         await self.alerts.process(
-            now, matches, ectx.places, [(LiveFacts(t, ectx), ev) for t, ev in events or []]
-        )
+            now, matches + filed_matches, ectx.places,
+            [(LiveFacts(t, ectx), ev) for t, ev in events or []], cancelled,
+        )  # fmt: skip
         self.last_eval_ms = (time.perf_counter() - started) * 1000
         self.last_eval_at = now
         self._publish_live(all_facts, now)
+
+    async def filed_facts(
+        self, ectx: EvalContext, flown: set[str] | None = None
+    ) -> list[FiledFacts]:
+        """Facts for the filed flights no live aircraft is flying (or has flown)."""
+        if self.swim is None:
+            return []
+        if flown is None:
+            flown = flown_keys(self.swim_flights, self.store.values(), ectx.now)
+        candidates = self.swim_flights.filed_candidates(ectx.now, flown)
+        return await self.filed_tracks.facts(ectx, candidates)
+
+    async def evaluate_filed(
+        self, ectx: EvalContext, tracks: list[Track]
+    ) -> tuple[list[Match], set[str]]:
+        """Filed flights for the filters that opted in, through the same compiled filters, and
+        the cancelled plans of open filed-only episodes."""
+        self.filed_matches = {}
+        if self.swim is None:
+            return [], set()
+        flown = flown_keys(self.swim_flights, tracks, ectx.now)
+        self.swim_flights.mark_seen(flown, ectx.now)
+        open_keys = {
+            ep.filed_key for ep in self.alerts.episodes.values()
+            if ep.filed_key and ep.adsb_seen_at is None
+        }  # fmt: skip
+        cancelled = {
+            k for k in open_keys
+            if (fl := self.swim_flights.flights.get(k)) is not None and fl.cancelled
+        }  # fmt: skip
+        wanted: list[tuple[FilterOut, CompiledFilter]] = []
+        for f in self.filters:
+            compiled = self.compiled.get(f.id)
+            if f.enabled and f.definition.include_filed and compiled is not None and compiled.valid:
+                wanted.append((f, compiled))
+        if not wanted:
+            return [], cancelled
+        out: list[Match] = []
+        for facts in await self.filed_facts(ectx, flown):
+            for f, compiled in wanted:
+                if compiled.matches(facts) and not is_excluded(
+                    self.exclusions, f.id, facts, ectx.now
+                ):
+                    out.append(Match(f, compiled, facts))
+                    self.filed_matches.setdefault(facts.hex, []).append(f.id)
+        return out, cancelled
 
     def _publish_live(self, all_facts: list[LiveFacts], now: float) -> None:
         if not self.broker.clients or now - self._last_publish < LIVE_PUBLISH_MIN_INTERVAL_S:
