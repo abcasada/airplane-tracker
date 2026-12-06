@@ -16,6 +16,7 @@ import {
   saveViewPref,
   sectionOf,
   setRangeEnd,
+  setWithin,
   SIMPLE_FIELDS,
   toTree,
   type SimpleForm,
@@ -269,8 +270,9 @@ describe('trees that need the full builder', () => {
   })
 
   it('rejects place fields that simple mode does not show', () => {
+    // An ETA alone isn't a row; it's only simple as "within" next to its predicted row.
     expect(reasons(root([c('arrival_eta_s', 'le', 600, { place: AIRPORT })]))).toEqual([
-      "'Arrives in' isn't one of the simple-mode fields.",
+      "'Arrives in' is only simple as “within” next to 'Arriving soon: yes' for the same place.",
     ])
     expect(reasons(root([c('inside_area', 'is_true', null, { place: AREA })]))).toHaveLength(1)
   })
@@ -344,6 +346,91 @@ describe('place rows', () => {
     expect(row(form, 'height_above_place_ft').place).toBe(AIRPORT)
     expect(row(form, 'military').place).toBeNull()
     expect(toTree(form, root([])).children).toHaveLength(1)
+  })
+})
+
+describe('within N min on predicted rows', () => {
+  const eta = (field: string, value: unknown, extra: Partial<Condition> = {}) =>
+    c(field, 'le', value, { id: `s-${field}`, ...extra })
+
+  it('writes an ETA condition right after the predicted one, on the same place', () => {
+    const form = emptyForm(opts)
+    row(form, 'military').flag = true
+    const arr = row(form, 'predicted_arrival')
+    arr.flag = true
+    setWithin(arr, 10)
+    const entry = row(form, 'predicted_entry')
+    entry.flag = true
+    setWithin(entry, 2.5)
+    const tree = toTree(form, root([]))
+    const base = { type: 'cond', enabled: true }
+    expect(tree.children).toEqual([
+      { ...base, id: 's-predicted_arrival', field: 'predicted_arrival', op: 'is_true', value: null, place: AIRPORT },
+      { ...base, id: 's-arrival_eta_s', field: 'arrival_eta_s', op: 'le', value: 600, place: AIRPORT },
+      { ...base, id: 's-predicted_entry', field: 'predicted_entry', op: 'is_true', value: null, place: AREA },
+      { ...base, id: 's-entry_eta_s', field: 'entry_eta_s', op: 'le', value: 150, place: AREA },
+      { ...base, id: 's-military', field: 'military', op: 'is_true', value: null, place: null },
+    ])
+    // Round trip: one row each, with "within".
+    const back = ok(tree)
+    expect(back).toEqual(form)
+    expect(row(back, 'predicted_arrival').withinS).toBe(600)
+    expect(toTree(back, tree)).toEqual(tree)
+  })
+
+  it('without "within" there is no ETA condition, and the row round-trips', () => {
+    const form = emptyForm(opts)
+    row(form, 'predicted_arrival').flag = true
+    const tree = toTree(form, root([]))
+    expect(tree.children.map((x) => (x.type === 'cond' ? x.field : ''))).toEqual(['predicted_arrival'])
+    expect(row(ok(tree), 'predicted_arrival').withinS).toBeNull()
+    expect(ok(tree)).toEqual(form)
+  })
+
+  it('"within" is only written with "yes", and clears with a blank or negative value', () => {
+    const form = emptyForm(opts)
+    const arr = row(form, 'predicted_arrival')
+    arr.flag = false
+    setWithin(arr, 5)
+    expect(toTree(form, root([])).children).toHaveLength(1)
+    setWithin(arr, null)
+    expect(arr.withinS).toBeNull()
+    setWithin(arr, -3)
+    expect(arr.withinS).toBeNull()
+    setWithin(arr, Number('x'))
+    expect(arr.withinS).toBeNull()
+  })
+
+  it('reads an existing pair wherever it sits, keeping ids, order and the "any airport" place', () => {
+    const g = root([
+      eta('arrival_eta_s', 900, { id: 'eta1', place: ANY_AIRPORT }),
+      c('military', 'is_true'),
+      c('predicted_arrival', 'is_true', null, { id: 'p1', place: ANY_AIRPORT }),
+    ])
+    const form = ok(g)
+    expect(row(form, 'predicted_arrival')).toMatchObject({ flag: true, place: ANY_AIRPORT, withinS: 900, withinId: 'eta1' })
+    expect(toTree(form, g)).toEqual(g)
+  })
+
+  it('falls back to Advanced for anything else', () => {
+    const arr = c('predicted_arrival', 'is_true', null, { place: AIRPORT })
+    // Different place.
+    expect(reasons(root([arr, eta('arrival_eta_s', 600, { place: 99 })]))).toEqual([
+      "'Arrives in' is only simple as “within” next to 'Arriving soon: yes' for the same place.",
+    ])
+    // "No" on the predicted row.
+    expect(reasons(root([{ ...arr, op: 'is_false' }, eta('arrival_eta_s', 600, { place: AIRPORT })]))).toHaveLength(1)
+    // Another operator, a non-number, switched off, used twice.
+    expect(reasons(root([arr, eta('arrival_eta_s', 600, { place: AIRPORT, op: 'lt' })]))).toEqual(["'Arrives in' uses “lt”."])
+    expect(reasons(root([arr, eta('arrival_eta_s', '600', { place: AIRPORT })]))).toEqual(["'Arrives in' needs a number."])
+    expect(reasons(root([arr, eta('arrival_eta_s', 600, { place: AIRPORT, enabled: false })]))).toEqual([
+      "'Arrives in' is switched off.",
+    ])
+    expect(
+      reasons(root([arr, eta('arrival_eta_s', 600, { place: AIRPORT }), eta('arrival_eta_s', 300, { id: 'x', place: AIRPORT })])),
+    ).toEqual(["'Arrives in' is used in more than one condition."])
+    // The ETA of the other predicted row.
+    expect(reasons(root([arr, eta('entry_eta_s', 600, { place: AIRPORT })]))).toHaveLength(1)
   })
 })
 

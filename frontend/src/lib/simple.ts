@@ -45,6 +45,16 @@ export function sectionOf(field: string): SimpleSection | null {
   return SECTION[field] ?? null
 }
 
+/**
+ * Predicted rows with an optional "within N min": an extra `eta ≤ N·60 s` condition on the same
+ * place, next to the predicted one, so the predicted field's confidence gate still applies.
+ */
+export const WITHIN_FIELD: Readonly<Record<string, string>> = {
+  predicted_arrival: 'arrival_eta_s',
+  predicted_entry: 'entry_eta_s',
+}
+const WITHIN_OF: Record<string, string> = Object.fromEntries(Object.entries(WITHIN_FIELD).map(([k, v]) => [v, k]))
+
 export interface SimpleRow {
   field: string
   kind: SimpleKind
@@ -58,6 +68,10 @@ export interface SimpleRow {
   minStrict: boolean
   maxStrict: boolean
   place: number | null
+  /** "Within N min" on predicted rows, in seconds (the ETA field's unit); written only with "yes". */
+  withinS: number | null
+  /** Id of the ETA condition "within" writes ('' for rows without one). */
+  withinId: string
 }
 
 export type SimpleForm = SimpleRow[]
@@ -181,6 +195,8 @@ function blankRow(spec: SimpleField, opts: SimpleOptions): SimpleRow {
     minStrict: false,
     maxStrict: false,
     place: opts.placeFor?.(spec.field) ?? null,
+    withinS: null,
+    withinId: WITHIN_FIELD[spec.field] ? `s-${WITHIN_FIELD[spec.field]}` : '',
   }
 }
 
@@ -234,18 +250,36 @@ function rowToCondition(row: SimpleRow): Condition {
   }
 }
 
+/** The ETA condition a predicted row's "within N min" writes, if it has one. */
+function withinCondition(row: SimpleRow): Condition | null {
+  const field = WITHIN_FIELD[row.field]
+  if (!field || row.kind !== 'flag' || row.flag !== true || row.withinS === null) return null
+  return { type: 'cond', id: row.withinId, field, op: 'le', value: row.withinS, place: row.place, enabled: true }
+}
+
+/** Sets a predicted row's "within N min" from minutes (null, negative or not a number = no limit). */
+export function setWithin(row: SimpleRow, minutes: number | null): void {
+  row.withinS = minutes !== null && Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes * 60) : null
+}
+
 /**
  * Rows → the root group's children ("all of"). Empty rows are omitted. Conditions that were
- * already in `root` keep their order, so switching views never reshuffles a filter.
+ * already in `root` keep their order, so switching views never reshuffles a filter; a new
+ * "within" condition goes right after its predicted one.
  */
 export function toTree(form: SimpleForm, root: Group): Group {
-  const conds = form.filter((r) => !rowIsEmpty(r)).map(rowToCondition)
   const before = new Map(root.children.map((c, i) => [c.id, i]))
-  const rank = (c: Condition, i: number) => before.get(c.id) ?? root.children.length + i
-  const ordered = conds
-    .map((c, i) => ({ c, r: rank(c, i) }))
-    .sort((a, b) => a.r - b.r)
-    .map((x) => x.c)
+  const ranked: { c: Condition; r: number }[] = []
+  form
+    .filter((r) => !rowIsEmpty(r))
+    .forEach((row, i) => {
+      const c = rowToCondition(row)
+      const r = before.get(c.id) ?? root.children.length + i
+      ranked.push({ c, r })
+      const w = withinCondition(row)
+      if (w) ranked.push({ c: w, r: before.get(w.id) ?? r + 0.5 })
+    })
+  const ordered = ranked.sort((a, b) => a.r - b.r).map((x) => x.c)
   return { ...root, mode: 'all', children: ordered }
 }
 
@@ -275,6 +309,8 @@ export function fromTree(root: Group, opts: SimpleOptions = {}): SimpleResult {
   const form = emptyForm(opts)
   const byField = new Map(form.map((r) => [r.field, r]))
   const seen = new Set<string>()
+  // "Within N min" conditions are read after their predicted rows, wherever they sit.
+  const withins: Condition[] = []
 
   for (const child of root.children) {
     if (child.type === 'group') {
@@ -284,6 +320,10 @@ export function fromTree(root: Group, opts: SimpleOptions = {}): SimpleResult {
     const c = child
     if (!c.field) {
       reasons.push('A condition has no field chosen yet.')
+      continue
+    }
+    if (WITHIN_OF[c.field]) {
+      withins.push(c)
       continue
     }
     const row = byField.get(c.field)
@@ -302,6 +342,25 @@ export function fromTree(root: Group, opts: SimpleOptions = {}): SimpleResult {
     }
     const why = fillRow(row, c)
     if (why) reasons.push(why.replace('{op}', `“${opName(c.field, c.op)}”`).replace('{field}', `'${label(c.field)}'`))
+  }
+
+  for (const c of withins) {
+    const row = byField.get(WITHIN_OF[c.field])!
+    const pred = `'${label(row.field)}: yes'`
+    if (seen.has(c.field)) {
+      reasons.push(`'${label(c.field)}' is used in more than one condition.`)
+      continue
+    }
+    seen.add(c.field)
+    if (!c.enabled) reasons.push(`'${label(c.field)}' is switched off.`)
+    else if (c.op !== 'le') reasons.push(`'${label(c.field)}' uses “${opName(c.field, c.op)}”.`)
+    else if (!isNum(c.value)) reasons.push(`'${label(c.field)}' needs a number.`)
+    else if (!seen.has(row.field) || row.flag !== true || row.place !== c.place) {
+      reasons.push(`'${label(c.field)}' is only simple as “within” next to ${pred} for the same place.`)
+    } else {
+      row.withinS = c.value
+      row.withinId = c.id
+    }
   }
   return reasons.length ? { ok: false, reasons } : { ok: true, form }
 }

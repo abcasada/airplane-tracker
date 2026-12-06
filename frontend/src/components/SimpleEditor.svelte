@@ -9,6 +9,8 @@
     rowWarning,
     sectionOf,
     setRangeEnd,
+    setWithin,
+    WITHIN_FIELD,
     toTree,
     type SimpleRow,
   } from '../lib/simple'
@@ -54,6 +56,16 @@
     sync()
   }
 
+  // A row with "within" writes two conditions; its count is the one after both.
+  function countId(row: SimpleRow): string {
+    return row.flag === true && row.withinS !== null && row.withinId in funnel ? row.withinId : row.id
+  }
+
+  function setWithinMin(row: SimpleRow, raw: string) {
+    setWithin(row, raw.trim() === '' ? null : Number(raw))
+    sync()
+  }
+
   function setPlace(row: SimpleRow, raw: string) {
     row.place = raw === '' ? null : Number(raw)
     followPlace(form, row, fieldAcceptsPlace)
@@ -70,6 +82,7 @@
     row.flag = null
     row.min = row.max = null
     row.minStrict = row.maxStrict = false
+    row.withinS = null
     sync()
   }
 
@@ -109,8 +122,8 @@
       <div class="srow" class:filled={!rowIsEmpty(row)}>
         <div class="label">
           <span class="name">{fd.label}</span>
-          {#if !rowIsEmpty(row) && row.id in funnel}
-            <span class="badge" title="Aircraft still matching after this row">{funnel[row.id]}</span>
+          {#if !rowIsEmpty(row) && countId(row) in funnel}
+            <span class="badge" title="Aircraft still matching after this row">{funnel[countId(row)]}</span>
           {/if}
           <button type="button" class="icon ghost" title="What is this?" onclick={() => (help = help === row.field ? null : row.field)}>ⓘ</button>
           {#if !rowIsEmpty(row)}
@@ -142,6 +155,23 @@
                 <button type="button" class:on={row.flag === false} onclick={() => setFlag(row, false)}>No</button>
               </div>
               {#if fd.place}{@render placePicker(row, fd, 'at')}{/if}
+              {#if WITHIN_FIELD[row.field] && row.flag === true}
+                {@const eta = catalog.byKey[WITHIN_FIELD[row.field]]}
+                <label class="within muted small" title={`Optional. Also requires “${eta?.label ?? 'ETA'}” to be at most this many minutes. Without it, the lead time in Settings → Prediction (or the place's own) decides how soon counts.`}>
+                  within
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    inputmode="decimal"
+                    placeholder="any"
+                    value={row.withinS === null ? '' : Math.round((row.withinS / 60) * 100) / 100}
+                    onchange={(e) => setWithinMin(row, (e.currentTarget as HTMLInputElement).value)}
+                    aria-label={`${fd.label}: within minutes`}
+                  />
+                  min
+                </label>
+              {/if}
             </div>
           {:else}
             <div class="inline">
@@ -263,6 +293,14 @@
   }
   .inline input {
     width: 7.5em;
+  }
+  .within {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .within input {
+    width: 5em;
   }
   .op {
     font-weight: 600;

@@ -115,6 +115,33 @@ def test_conditions_on_any_airport_share_one_airport() -> None:
     assert not mixed2.matches(f)
 
 
+def test_arriving_soon_within_n_min_keeps_the_confidence_gate() -> None:
+    """Simple mode's "Arriving soon: yes, within 10 min" on any active airport: the ETA must
+    belong to the airport whose arrival prediction is confident (active)."""
+    from app.predict.engine import Prediction, PredictionState, _Hysteresis
+
+    f = facts()
+    state = PredictionState()
+    # Confident arrival at Wichita in 20 min; a short but unconfident ETA for Salina.
+    state.by_place[ICT.id] = Prediction("arrival", 0.9, 0.9, 1200.0, active=True)
+    state.hysteresis[ICT.id] = _Hysteresis(active=True)
+    state.by_place[SLN.id] = Prediction("arrival", 0.2, 0.2, 300.0)
+    f.track.extra["prediction"] = state
+    within = compiled(
+        cond("predicted_arrival", "is_true", None, ANY_AIRPORT, id="s-predicted_arrival"),
+        cond("arrival_eta_s", "le", 600, ANY_AIRPORT, id="s-arrival_eta_s"),
+    )
+    assert not within.matches(f)
+    state.by_place[ICT.id].eta_s = 480.0
+    g = LiveFacts(f.track, f.ctx)  # fresh memo
+    assert within.matches(g) and within.bound_places(g) == {ANY_AIRPORT: ICT.id}
+    texts = [x["text"] for x in leaves(within.explain(g))]
+    assert texts == [
+        "Arriving soon (from any active airport: Wichita (KICT))",
+        "Arrives in (from any active airport: Wichita (KICT)) ≤ 600 s",
+    ]
+
+
 def test_airport_and_area_are_chosen_independently() -> None:
     inside = facts(lat=38.70, lon=-97.85, alt_baro_ft=8000)
     flt = compiled(
