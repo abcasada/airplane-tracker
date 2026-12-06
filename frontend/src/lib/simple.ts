@@ -69,25 +69,80 @@ export interface SimpleOptions {
   opLabel?: (field: string, op: string) => string
 }
 
-/** "Any active viewpoint" in a condition's place (the engine's ANY_VIEWPOINT). */
+/** Pseudo places in a condition's place (the engine's ANY_VIEWPOINT, ANY_AIRPORT, ANY_AREA). */
 export const ANY_VIEWPOINT = 0
+/** The filter matches if one active airport satisfies it; the engine reports which one. */
+export const ANY_AIRPORT = -1
+export const ANY_AREA = -2
+
+export const ANY_PLACE_LABELS: Record<number, string> = {
+  [ANY_VIEWPOINT]: 'Any active viewpoint',
+  [ANY_AIRPORT]: 'Any active airport',
+  [ANY_AREA]: 'Any active area',
+}
+
+export function isAnyPlace(id: number | null | undefined): boolean {
+  return id === ANY_VIEWPOINT || id === ANY_AIRPORT || id === ANY_AREA
+}
+
+type FieldPlaces = Pick<FieldDef, 'place' | 'place_roles' | 'any_viewpoint'>
+type PlaceLite = Pick<Place, 'id' | 'role' | 'enabled' | 'is_home'>
+
+function takesRole(fd: FieldPlaces, role: Place['role']): boolean {
+  return fd.place && (!fd.place_roles.length || fd.place_roles.includes(role))
+}
+
+/** Whether a field can use a pseudo place at all (the engine's check). */
+export function fieldTakesAnyPlace(fd: FieldPlaces, id: number): boolean {
+  if (id === ANY_VIEWPOINT) return fd.place && fd.any_viewpoint
+  if (id === ANY_AIRPORT) return takesRole(fd, 'airport')
+  if (id === ANY_AREA) return takesRole(fd, 'area')
+  return false
+}
 
 /**
- * Default place for a new place row: your first enabled airport or area that the field accepts,
- * since those are what simple mode is for. Without one, viewpoint fields fall back to "any
- * active viewpoint", then home, then whatever place the field accepts.
+ * The pseudo places a field's place picker offers: any active airport / area when you have a
+ * place of that role (or `current` already uses it), and any active viewpoint where it works.
  */
-export function defaultPlace(
-  fd: Pick<FieldDef, 'place' | 'place_roles' | 'any_viewpoint'>,
-  places: readonly Pick<Place, 'id' | 'role' | 'enabled' | 'is_home'>[],
-): number | null {
+export function anyPlaceOptions(
+  fd: FieldPlaces,
+  places: readonly Pick<Place, 'role'>[],
+  current: number | null = null,
+): { id: number; label: string }[] {
+  const has = (role: Place['role']) => places.some((p) => p.role === role)
+  const ids = [ANY_AIRPORT, ANY_AREA, ANY_VIEWPOINT].filter(
+    (id) =>
+      fieldTakesAnyPlace(fd, id) &&
+      (id === ANY_VIEWPOINT || id === current || has(id === ANY_AIRPORT ? 'airport' : 'area')),
+  )
+  return ids.map((id) => ({ id, label: ANY_PLACE_LABELS[id] }))
+}
+
+/**
+ * Default place for a new place row: "any active airport" when you have an enabled airport and
+ * the field accepts airports, else "any active area" likewise, since those are what simple mode
+ * is for. Without either, viewpoint fields fall back to "any active viewpoint", then home, then
+ * whatever place the field accepts.
+ */
+export function defaultPlace(fd: FieldPlaces, places: readonly PlaceLite[]): number | null {
   if (!fd.place) return null
-  const fits = places.filter((p) => !fd.place_roles.length || fd.place_roles.includes(p.role))
+  const enabledRole = (role: Place['role']) => places.some((p) => p.enabled && p.role === role)
+  if (takesRole(fd, 'airport') && enabledRole('airport')) return ANY_AIRPORT
+  if (takesRole(fd, 'area') && enabledRole('area')) return ANY_AREA
+  const fits = places.filter((p) => takesRole(fd, p.role))
   const enabled = fits.filter((p) => p.enabled)
-  const target = enabled.find((p) => p.role === 'airport' || p.role === 'area')
-  if (target) return target.id
   if (fd.any_viewpoint) return ANY_VIEWPOINT
   return (enabled.find((p) => p.is_home) ?? enabled[0] ?? fits[0])?.id ?? null
+}
+
+/**
+ * Display place for a new filter (where notification distances and the ETA are measured from):
+ * the airport, else the area, it matched, when you have one enabled; otherwise home.
+ */
+export function defaultDisplayPlace(places: readonly PlaceLite[]): number | null {
+  if (places.some((p) => p.enabled && p.role === 'airport')) return ANY_AIRPORT
+  if (places.some((p) => p.enabled && p.role === 'area')) return ANY_AREA
+  return places.find((p) => p.is_home)?.id ?? null
 }
 
 /**

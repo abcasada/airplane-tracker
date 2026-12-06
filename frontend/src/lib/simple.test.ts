@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ANY_AIRPORT,
+  ANY_AREA,
   ANY_VIEWPOINT,
+  anyPlaceOptions,
+  defaultDisplayPlace,
   defaultPlace,
+  fieldTakesAnyPlace,
   emptyForm,
   followPlace,
   fromTree,
@@ -181,6 +186,32 @@ describe('round trips', () => {
     expect(toTree(form, g)).toEqual(g)
   })
 
+  it('round-trips "any active airport" and "any active area" (the new-row defaults)', () => {
+    const anyOpts: SimpleOptions = {
+      ...opts,
+      placeFor: (f) =>
+        ({ predicted_arrival: ANY_AIRPORT, predicted_entry: ANY_AREA, distance_nm: ANY_AIRPORT, height_above_place_ft: ANY_AIRPORT })[
+          f
+        ] ?? null,
+    }
+    const form = emptyForm(anyOpts)
+    expect(row(form, 'predicted_arrival').place).toBe(ANY_AIRPORT)
+    expect(row(form, 'predicted_entry').place).toBe(ANY_AREA)
+    row(form, 'predicted_arrival').flag = true
+    row(form, 'predicted_entry').flag = true
+    setRangeEnd(row(form, 'distance_nm'), 'max', 40)
+    const tree = toTree(form, root([]))
+    expect(tree.children.map((x) => (x.type === 'cond' ? [x.field, x.place] : null))).toEqual([
+      ['predicted_arrival', ANY_AIRPORT],
+      ['predicted_entry', ANY_AREA],
+      ['distance_nm', ANY_AIRPORT],
+    ])
+    const back = fromTree(tree, anyOpts)
+    if (!back.ok) throw new Error(back.reasons.join(' '))
+    expect(back.form).toEqual(form)
+    expect(toTree(back.form, tree)).toEqual(tree)
+  })
+
   it('"at the airport": close to it and low (on the ground counts as 0 ft)', () => {
     const form = emptyForm(opts)
     setRangeEnd(row(form, 'distance_nm'), 'max', 3)
@@ -329,28 +360,61 @@ describe('defaultPlace', () => {
   const arrival = field(['airport'], false)
   const entry = field(['area'], false)
   const visible = field(['viewpoint'], true)
+  const height = field([], true)
 
-  it('prefers your first enabled airport or area over viewpoints', () => {
+  it('prefers any active airport, then any active area, over viewpoints', () => {
     const places = [
       place(1, 'viewpoint', { is_home: true }),
       place(2, 'airport', { enabled: false }),
       place(3, 'area'),
       place(4, 'airport'),
     ]
-    expect(defaultPlace(distance, places)).toBe(3)
-    expect(defaultPlace(arrival, places)).toBe(4)
-    expect(defaultPlace(entry, places)).toBe(3)
+    expect(defaultPlace(distance, places)).toBe(ANY_AIRPORT)
+    expect(defaultPlace(height, places)).toBe(ANY_AIRPORT)
+    expect(defaultPlace(arrival, places)).toBe(ANY_AIRPORT)
+    expect(defaultPlace(entry, places)).toBe(ANY_AREA)
     expect(defaultPlace(visible, places)).toBe(ANY_VIEWPOINT)
+  })
+
+  it('uses any active area for place rows when you have areas but no airports', () => {
+    const places = [place(1, 'viewpoint', { is_home: true }), place(3, 'area'), place(2, 'airport', { enabled: false })]
+    expect(defaultPlace(distance, places)).toBe(ANY_AREA)
+    expect(defaultPlace(entry, places)).toBe(ANY_AREA)
+    // Only a switched-off airport: the arrival row points at it rather than at nothing.
+    expect(defaultPlace(arrival, places)).toBe(2)
   })
 
   it('falls back to any viewpoint, then home, then any place the field takes, then none', () => {
     const viewpoints = [place(1, 'viewpoint', { is_home: true })]
     expect(defaultPlace(distance, viewpoints)).toBe(ANY_VIEWPOINT)
     expect(defaultPlace(arrival, viewpoints)).toBeNull()
+    expect(defaultPlace(entry, viewpoints)).toBeNull()
     expect(defaultPlace(arrival, [place(5, 'airport', { enabled: false })])).toBe(5)
     const noAggregate = field(['viewpoint'], false)
     expect(defaultPlace(noAggregate, [place(6, 'viewpoint'), place(8, 'viewpoint', { is_home: true })])).toBe(8)
     expect(defaultPlace({ place: false, place_roles: [], any_viewpoint: false }, viewpoints)).toBeNull()
+  })
+
+  it('offers the pseudo places a field takes, when you have such places', () => {
+    const places = [place(1, 'viewpoint', { is_home: true }), place(4, 'airport')]
+    const ids = (f: typeof distance, cur: number | null = null) => anyPlaceOptions(f, places, cur).map((o) => o.id)
+    expect(ids(distance)).toEqual([ANY_AIRPORT, ANY_VIEWPOINT])
+    expect(ids(arrival)).toEqual([ANY_AIRPORT])
+    expect(ids(entry)).toEqual([])
+    // A condition already using "any active area" keeps its option, so it still shows.
+    expect(ids(entry, ANY_AREA)).toEqual([ANY_AREA])
+    expect(ids(visible)).toEqual([ANY_VIEWPOINT])
+    expect(anyPlaceOptions(arrival, places)[0].label).toBe('Any active airport')
+    expect(fieldTakesAnyPlace(arrival, ANY_AREA)).toBe(false)
+    expect(fieldTakesAnyPlace(distance, ANY_AREA)).toBe(true)
+    expect(fieldTakesAnyPlace(arrival, ANY_VIEWPOINT)).toBe(false)
+  })
+
+  it('new filters measure from the matched airport, else area, else home', () => {
+    expect(defaultDisplayPlace([place(1, 'viewpoint', { is_home: true }), place(4, 'airport')])).toBe(ANY_AIRPORT)
+    expect(defaultDisplayPlace([place(1, 'viewpoint', { is_home: true }), place(3, 'area')])).toBe(ANY_AREA)
+    expect(defaultDisplayPlace([place(1, 'viewpoint', { is_home: true }), place(4, 'airport', { enabled: false })])).toBe(1)
+    expect(defaultDisplayPlace([])).toBeNull()
   })
 })
 

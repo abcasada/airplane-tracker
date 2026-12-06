@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { catalog, fieldAcceptsPlace, opLabel, placesFor, simpleOptions } from '../lib/catalog.svelte'
+  import { anyPlacesFor, catalog, fieldAcceptsPlace, opLabel, placesFor, simpleOptions } from '../lib/catalog.svelte'
   import {
     emptyForm,
     followPlace,
@@ -83,6 +83,7 @@
 
 {#snippet placePicker(row: SimpleRow, fd: FieldDef, word: string)}
   {@const places = placesFor(fd)}
+  {@const anyPlaces = anyPlacesFor(fd, row.place)}
   <span class="muted small">{word}</span>
   <select
     class="place"
@@ -90,8 +91,8 @@
     onchange={(e) => setPlace(row, (e.currentTarget as HTMLSelectElement).value)}
     aria-label={`${fd.label}: place`}
   >
-    {#if fd.any_viewpoint}<option value={0}>Any active viewpoint</option>{/if}
-    {#if places.length === 0 && !fd.any_viewpoint}<option value="">No suitable place yet</option>{/if}
+    {#each anyPlaces as a (a.id)}<option value={a.id}>{a.label}</option>{/each}
+    {#if places.length === 0 && anyPlaces.length === 0}<option value="">No suitable place yet</option>{/if}
     {#each places as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
   </select>
 {/snippet}

@@ -1,5 +1,5 @@
 import { get } from './api'
-import { ANY_VIEWPOINT, defaultPlace, type SimpleOptions } from './simple'
+import { anyPlaceOptions, defaultPlace, fieldTakesAnyPlace, isAnyPlace, type SimpleOptions } from './simple'
 import type { FieldDef, Place } from './types'
 
 export const OP_LABELS: Record<string, string> = {
@@ -83,12 +83,17 @@ export function opLabel(f: FieldDef | undefined, op: string): string {
   return OP_LABELS[op] ?? op
 }
 
-/** Whether a field's place picker offers this place (or "any active viewpoint"). */
+/** Whether a field's place picker offers this place (or a pseudo place like "any active airport"). */
 export function fieldAcceptsPlace(key: string, place: number): boolean {
   const f = catalog.byKey[key]
   if (!f?.place) return false
-  if (place === ANY_VIEWPOINT) return f.any_viewpoint
+  if (isAnyPlace(place)) return fieldTakesAnyPlace(f, place)
   return placesFor(f).some((p) => p.id === place)
+}
+
+/** Pseudo place options for a field's place picker. */
+export function anyPlacesFor(f: FieldDef, current: number | null = null): { id: number; label: string }[] {
+  return anyPlaceOptions(f, catalog.places, current)
 }
 
 /** Catalog lookups for simple mode. New place rows default to your airports and areas. */
