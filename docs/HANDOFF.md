@@ -39,6 +39,12 @@ phone through the user's own **ntfy** server. One Docker container; PWA web UI w
     `filed_to_place`, `filed_eta_s`, …); filed plans take priority as routes. Off until the five
     `SWIM_*` env vars are set.
   - `docs/NTFY.md` now covers ntfy behind the shared tunnel and an existing ntfy server.
+- **2026-12-06 (branch `claude/filed-alerts`):** alerts for FAA-filed flights not yet on ADS-B
+  (PLAN.md §10.1c): per-filter "Also alert on filed flights not yet seen on ADS-B"
+  (`include_filed`), `filters/filed.py` (position-less facts through the same engine), field
+  `filed_only`, episodes that continue (same ntfy notification, updated in place) when the
+  aircraft appears, cancellation updates, preview/why-not/backtest support, migration 0013.
+  Mock-tested with synthetic SWIM flights only.
 - **Last verified 2026-11-17 (`claude/integration-2`):** 231 backend tests, ruff and
   `mypy --strict` clean; frontend check, 37 tests and build clean (host has no Node: run npm in
   `node:22-slim`). **None of the new UI has been looked at in a browser.**
@@ -109,6 +115,20 @@ Claude recommended these and the user adopted them for the autonomous session
 ## Decided without the user (revisit)
 
 (None yet. Autonomous sessions add one line per decision: what, why, how to change it.)
+
+- Filed-flight alerts are a per-filter switch with no global/place cascade: it changes what a
+  filter matches, not how loudly. Add a setting in `AlertingSettings` if a global default is wanted.
+- Fields a filed flight can't know are unknown, so positive tests on them fail: filters need
+  `ANY(Arriving soon, Filed to arrive here)`. The alternative (skip unknown conditions) would
+  break "one engine"; change `KNOWN_FIELDS` in `filters/filed.py` to widen what's known.
+- When the aircraft appears, the filed notification is replaced silently (`update=True`), not
+  re-alerted. To make it sound, drop `update=True` in `AlertManager._appeared`.
+- A cancelled plan updates the sent notification in place ("✖ Cancelled · …"), counted against
+  the daily ceiling. Remove the `_cancelled` call in `AlertManager.process` to end silently.
+- A flight seen on ADS-B once is never "filed, not seen" again (`FiledFlight.seen_at`), even if
+  the aircraft is lost before arriving; avoids repeat alerts for aircraft flying through coverage.
+- Filed-only notifications open the alert page (no live aircraft page yet) and have no
+  "Mute 1 day" button (the signed mute token carries a hex). "Not useful" still works.
 
 ## Suggested next work
 
