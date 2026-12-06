@@ -13,7 +13,7 @@
   import { catalog, loadCatalog, simpleOptions } from '../lib/catalog.svelte'
   import { fmtTime } from '../lib/format'
   import { navigate } from '../lib/router.svelte'
-  import { fromTree, loadViewPref, saveViewPref, type BuilderView } from '../lib/simple'
+  import { defaultDisplayPlace, fromTree, loadViewPref, saveViewPref, type BuilderView } from '../lib/simple'
   import { toast } from '../lib/toast.svelte'
   import {
     blankFilter,
@@ -84,8 +84,8 @@
         const stored = sessionStorage.getItem('filter-template')
         sessionStorage.removeItem('filter-template')
         draft = stored ? (JSON.parse(stored) as FilterIn) : blankFilter()
-        if (!draft.definition.display_place_id) {
-          draft.definition.display_place_id = catalog.places.find((p) => p.is_home)?.id ?? null
+        if (draft.definition.display_place_id == null) {
+          draft.definition.display_place_id = defaultDisplayPlace(catalog.places)
         }
         original = ''
       } else {

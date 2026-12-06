@@ -51,6 +51,12 @@
         Distances and directions relative to
         <select bind:value={definition.display_place_id}>
           <option value={null}>— none —</option>
+          {#if catalog.places.some((p) => p.role === 'airport') || definition.display_place_id === -1}
+            <option value={-1}>The airport it matched (or the nearest active one)</option>
+          {/if}
+          {#if catalog.places.some((p) => p.role === 'area') || definition.display_place_id === -2}
+            <option value={-2}>The area it matched (or the nearest active one)</option>
+          {/if}
           <option value={0}>Nearest active viewpoint</option>
           {#each catalog.places as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>

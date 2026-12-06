@@ -45,6 +45,16 @@ export function sectionOf(field: string): SimpleSection | null {
   return SECTION[field] ?? null
 }
 
+/**
+ * Predicted rows with an optional "within N min": an extra `eta ≤ N·60 s` condition on the same
+ * place, next to the predicted one, so the predicted field's confidence gate still applies.
+ */
+export const WITHIN_FIELD: Readonly<Record<string, string>> = {
+  predicted_arrival: 'arrival_eta_s',
+  predicted_entry: 'entry_eta_s',
+}
+const WITHIN_OF: Record<string, string> = Object.fromEntries(Object.entries(WITHIN_FIELD).map(([k, v]) => [v, k]))
+
 export interface SimpleRow {
   field: string
   kind: SimpleKind
@@ -58,6 +68,10 @@ export interface SimpleRow {
   minStrict: boolean
   maxStrict: boolean
   place: number | null
+  /** "Within N min" on predicted rows, in seconds (the ETA field's unit); written only with "yes". */
+  withinS: number | null
+  /** Id of the ETA condition "within" writes ('' for rows without one). */
+  withinId: string
 }
 
 export type SimpleForm = SimpleRow[]
@@ -69,25 +83,80 @@ export interface SimpleOptions {
   opLabel?: (field: string, op: string) => string
 }
 
-/** "Any active viewpoint" in a condition's place (the engine's ANY_VIEWPOINT). */
+/** Pseudo places in a condition's place (the engine's ANY_VIEWPOINT, ANY_AIRPORT, ANY_AREA). */
 export const ANY_VIEWPOINT = 0
+/** The filter matches if one active airport satisfies it; the engine reports which one. */
+export const ANY_AIRPORT = -1
+export const ANY_AREA = -2
+
+export const ANY_PLACE_LABELS: Record<number, string> = {
+  [ANY_VIEWPOINT]: 'Any active viewpoint',
+  [ANY_AIRPORT]: 'Any active airport',
+  [ANY_AREA]: 'Any active area',
+}
+
+export function isAnyPlace(id: number | null | undefined): boolean {
+  return id === ANY_VIEWPOINT || id === ANY_AIRPORT || id === ANY_AREA
+}
+
+type FieldPlaces = Pick<FieldDef, 'place' | 'place_roles' | 'any_viewpoint'>
+type PlaceLite = Pick<Place, 'id' | 'role' | 'enabled' | 'is_home'>
+
+function takesRole(fd: FieldPlaces, role: Place['role']): boolean {
+  return fd.place && (!fd.place_roles.length || fd.place_roles.includes(role))
+}
+
+/** Whether a field can use a pseudo place at all (the engine's check). */
+export function fieldTakesAnyPlace(fd: FieldPlaces, id: number): boolean {
+  if (id === ANY_VIEWPOINT) return fd.place && fd.any_viewpoint
+  if (id === ANY_AIRPORT) return takesRole(fd, 'airport')
+  if (id === ANY_AREA) return takesRole(fd, 'area')
+  return false
+}
 
 /**
- * Default place for a new place row: your first enabled airport or area that the field accepts,
- * since those are what simple mode is for. Without one, viewpoint fields fall back to "any
- * active viewpoint", then home, then whatever place the field accepts.
+ * The pseudo places a field's place picker offers: any active airport / area when you have a
+ * place of that role (or `current` already uses it), and any active viewpoint where it works.
  */
-export function defaultPlace(
-  fd: Pick<FieldDef, 'place' | 'place_roles' | 'any_viewpoint'>,
-  places: readonly Pick<Place, 'id' | 'role' | 'enabled' | 'is_home'>[],
-): number | null {
+export function anyPlaceOptions(
+  fd: FieldPlaces,
+  places: readonly Pick<Place, 'role'>[],
+  current: number | null = null,
+): { id: number; label: string }[] {
+  const has = (role: Place['role']) => places.some((p) => p.role === role)
+  const ids = [ANY_AIRPORT, ANY_AREA, ANY_VIEWPOINT].filter(
+    (id) =>
+      fieldTakesAnyPlace(fd, id) &&
+      (id === ANY_VIEWPOINT || id === current || has(id === ANY_AIRPORT ? 'airport' : 'area')),
+  )
+  return ids.map((id) => ({ id, label: ANY_PLACE_LABELS[id] }))
+}
+
+/**
+ * Default place for a new place row: "any active airport" when you have an enabled airport and
+ * the field accepts airports, else "any active area" likewise, since those are what simple mode
+ * is for. Without either, viewpoint fields fall back to "any active viewpoint", then home, then
+ * whatever place the field accepts.
+ */
+export function defaultPlace(fd: FieldPlaces, places: readonly PlaceLite[]): number | null {
   if (!fd.place) return null
-  const fits = places.filter((p) => !fd.place_roles.length || fd.place_roles.includes(p.role))
+  const enabledRole = (role: Place['role']) => places.some((p) => p.enabled && p.role === role)
+  if (takesRole(fd, 'airport') && enabledRole('airport')) return ANY_AIRPORT
+  if (takesRole(fd, 'area') && enabledRole('area')) return ANY_AREA
+  const fits = places.filter((p) => takesRole(fd, p.role))
   const enabled = fits.filter((p) => p.enabled)
-  const target = enabled.find((p) => p.role === 'airport' || p.role === 'area')
-  if (target) return target.id
   if (fd.any_viewpoint) return ANY_VIEWPOINT
   return (enabled.find((p) => p.is_home) ?? enabled[0] ?? fits[0])?.id ?? null
+}
+
+/**
+ * Display place for a new filter (where notification distances and the ETA are measured from):
+ * the airport, else the area, it matched, when you have one enabled; otherwise home.
+ */
+export function defaultDisplayPlace(places: readonly PlaceLite[]): number | null {
+  if (places.some((p) => p.enabled && p.role === 'airport')) return ANY_AIRPORT
+  if (places.some((p) => p.enabled && p.role === 'area')) return ANY_AREA
+  return places.find((p) => p.is_home)?.id ?? null
 }
 
 /**
@@ -126,6 +195,8 @@ function blankRow(spec: SimpleField, opts: SimpleOptions): SimpleRow {
     minStrict: false,
     maxStrict: false,
     place: opts.placeFor?.(spec.field) ?? null,
+    withinS: null,
+    withinId: WITHIN_FIELD[spec.field] ? `s-${WITHIN_FIELD[spec.field]}` : '',
   }
 }
 
@@ -179,18 +250,36 @@ function rowToCondition(row: SimpleRow): Condition {
   }
 }
 
+/** The ETA condition a predicted row's "within N min" writes, if it has one. */
+function withinCondition(row: SimpleRow): Condition | null {
+  const field = WITHIN_FIELD[row.field]
+  if (!field || row.kind !== 'flag' || row.flag !== true || row.withinS === null) return null
+  return { type: 'cond', id: row.withinId, field, op: 'le', value: row.withinS, place: row.place, enabled: true }
+}
+
+/** Sets a predicted row's "within N min" from minutes (null, negative or not a number = no limit). */
+export function setWithin(row: SimpleRow, minutes: number | null): void {
+  row.withinS = minutes !== null && Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes * 60) : null
+}
+
 /**
  * Rows → the root group's children ("all of"). Empty rows are omitted. Conditions that were
- * already in `root` keep their order, so switching views never reshuffles a filter.
+ * already in `root` keep their order, so switching views never reshuffles a filter; a new
+ * "within" condition goes right after its predicted one.
  */
 export function toTree(form: SimpleForm, root: Group): Group {
-  const conds = form.filter((r) => !rowIsEmpty(r)).map(rowToCondition)
   const before = new Map(root.children.map((c, i) => [c.id, i]))
-  const rank = (c: Condition, i: number) => before.get(c.id) ?? root.children.length + i
-  const ordered = conds
-    .map((c, i) => ({ c, r: rank(c, i) }))
-    .sort((a, b) => a.r - b.r)
-    .map((x) => x.c)
+  const ranked: { c: Condition; r: number }[] = []
+  form
+    .filter((r) => !rowIsEmpty(r))
+    .forEach((row, i) => {
+      const c = rowToCondition(row)
+      const r = before.get(c.id) ?? root.children.length + i
+      ranked.push({ c, r })
+      const w = withinCondition(row)
+      if (w) ranked.push({ c: w, r: before.get(w.id) ?? r + 0.5 })
+    })
+  const ordered = ranked.sort((a, b) => a.r - b.r).map((x) => x.c)
   return { ...root, mode: 'all', children: ordered }
 }
 
@@ -220,6 +309,8 @@ export function fromTree(root: Group, opts: SimpleOptions = {}): SimpleResult {
   const form = emptyForm(opts)
   const byField = new Map(form.map((r) => [r.field, r]))
   const seen = new Set<string>()
+  // "Within N min" conditions are read after their predicted rows, wherever they sit.
+  const withins: Condition[] = []
 
   for (const child of root.children) {
     if (child.type === 'group') {
@@ -229,6 +320,10 @@ export function fromTree(root: Group, opts: SimpleOptions = {}): SimpleResult {
     const c = child
     if (!c.field) {
       reasons.push('A condition has no field chosen yet.')
+      continue
+    }
+    if (WITHIN_OF[c.field]) {
+      withins.push(c)
       continue
     }
     const row = byField.get(c.field)
@@ -247,6 +342,25 @@ export function fromTree(root: Group, opts: SimpleOptions = {}): SimpleResult {
     }
     const why = fillRow(row, c)
     if (why) reasons.push(why.replace('{op}', `“${opName(c.field, c.op)}”`).replace('{field}', `'${label(c.field)}'`))
+  }
+
+  for (const c of withins) {
+    const row = byField.get(WITHIN_OF[c.field])!
+    const pred = `'${label(row.field)}: yes'`
+    if (seen.has(c.field)) {
+      reasons.push(`'${label(c.field)}' is used in more than one condition.`)
+      continue
+    }
+    seen.add(c.field)
+    if (!c.enabled) reasons.push(`'${label(c.field)}' is switched off.`)
+    else if (c.op !== 'le') reasons.push(`'${label(c.field)}' uses “${opName(c.field, c.op)}”.`)
+    else if (!isNum(c.value)) reasons.push(`'${label(c.field)}' needs a number.`)
+    else if (!seen.has(row.field) || row.flag !== true || row.place !== c.place) {
+      reasons.push(`'${label(c.field)}' is only simple as “within” next to ${pred} for the same place.`)
+    } else {
+      row.withinS = c.value
+      row.withinId = c.id
+    }
   }
   return reasons.length ? { ok: false, reasons } : { ok: true, form }
 }

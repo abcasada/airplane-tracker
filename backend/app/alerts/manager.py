@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from app.clock import Clock
 from app.db import Database
 from app.filters.engine import CompiledFilter
-from app.filters.facts import LiveFacts, display_place
+from app.filters.facts import Binding, LiveFacts, display_place
 from app.filters.models import FilterOut, NotifySettings, QuietHours
 from app.notify.base import Notifier, NotifyError, OutgoingNotification
 from app.places.models import Place
@@ -61,6 +61,20 @@ class Match:
     filter: FilterOut
     compiled: CompiledFilter
     facts: LiveFacts
+
+    def display_place(self) -> Place | None:
+        """Where notification text measures from; "any active airport/area" is the one matched."""
+        bound = self.compiled.bound_places(self.facts)
+        return display_place(self.filter.definition.display_place_id, self.facts, bound)
+
+    def place(self) -> Place | None:
+        """The place an alert records: the display place, else the airport or area matched."""
+        if (p := self.display_place()) is not None:
+            return p
+        bound = self.compiled.bound_places(self.facts)
+        return next(
+            (self.facts.ctx.places[i] for i in bound.values() if i in self.facts.ctx.places), None
+        )
 
 
 @dataclass
@@ -205,7 +219,7 @@ class AlertManager:
         for m in matches:
             key = (m.filter.id, m.facts.hex)
             seen[key] = m
-            place = display_place(m.filter.definition.display_place_id, m.facts)
+            place = m.place()
             dist = fmt.distance_for(m.facts, place)
             ep = self.episodes.get(key)
             if ep is None:
@@ -257,7 +271,7 @@ class AlertManager:
             return
         if now - sent.last_sent_at < ETA_UPDATE_MIN_GAP_S or old <= now:
             return
-        place = display_place(m.filter.definition.display_place_id, m.facts)
+        place = m.display_place()
         eta = fmt.eta_seconds(m.facts, place)
         if eta is None or eta <= 0:
             return
@@ -388,7 +402,8 @@ class AlertManager:
         lead, _ = sendable[0]
         shown = event if announce_event else None
         out = self._build(lead.filter, lead.facts, [m.filter for m, _ in sendable],
-                          tuple(a for _, a in sendable), now, shown)  # fmt: skip
+                          tuple(a for _, a in sendable), now, shown,
+                          lead.compiled.bound_places(lead.facts))  # fmt: skip
         error = await self._send(out)
         await self._record(out, shown.kind if shown else "new", now, error)
         for alert_id in out.alert_ids:
@@ -418,9 +433,10 @@ class AlertManager:
         alert_ids: tuple[int, ...],
         now: float,
         event: FlightEvent | None = None,
+        bound: Binding | None = None,
     ) -> OutgoingNotification:
         n = lead.definition.notify
-        place = display_place(lead.definition.display_place_id, facts)
+        place = display_place(lead.definition.display_place_id, facts, bound)
         values = fmt.template_values(facts, place, [f.name for f in filters])
         if event is not None:
             values["event"] = event.describe()

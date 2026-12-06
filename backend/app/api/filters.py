@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from app.auth.deps import Ctx, CurrentUser
 from app.context import AppContext
 from app.filters.engine import CompiledFilter, describe
-from app.filters.facts import LiveFacts
+from app.filters.facts import LiveFacts, display_place
 from app.filters.models import FilterDefinition, FilterIn, FilterOut
 from app.filters.repo import FilterRepo
 from app.replay.backtest import BacktestSpec
@@ -130,8 +130,17 @@ async def preview(body: PreviewBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
                 else:
                     matching.append(f)
     home = rt.home()
-    display = places.get(body.definition.display_place_id or -1) or home
-    matching.sort(key=lambda f: (f.get("distance_nm", display.id) if display else None) or 1e9)
+    display_id = body.definition.display_place_id
+    shown = {
+        f.hex: display_place(display_id, f, compiled.bound_places(f)) or home for f in matching
+    }
+
+    def dist(f: LiveFacts) -> float:
+        p = shown[f.hex]
+        d = f.get("distance_nm", p.id) if p else None
+        return float(d) if d is not None else 1e9
+
+    matching.sort(key=dist)
     return {
         "summary": describe(body.definition, places),
         "errors": compiled.errors,
@@ -139,7 +148,7 @@ async def preview(body: PreviewBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
         "match_count": len(matching),
         "excluded": excluded,
         "matches": [
-            aircraft_summary(f, display, rt.matches.get(f.hex, []))
+            aircraft_summary(f, shown[f.hex], rt.matches.get(f.hex, []))
             for f in matching[:PREVIEW_LIMIT]
         ],
         "funnel": compiled.funnel(list(facts)) if not compiled.errors else [],
