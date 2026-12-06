@@ -230,7 +230,9 @@ class FR24Service:
             now = self.clock.now()
             self.last_latency_ms = (time.perf_counter() - started) * 1000
             self.breaker.success(now)
-            credits = self.credits_per_flight * max(1, len(found))
+            # Rows we couldn't parse still cost credits.
+            billed = max(1, len(found), self.source.last_rows)
+            credits = self.credits_per_flight * billed
             self.meter.settle(now, worst, credits)
             self._count(now, credits)
             self.counts[purpose] += 1

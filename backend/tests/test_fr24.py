@@ -151,6 +151,22 @@ async def test_lookup_charges_credits_caches_and_enforces_cap(db: Database) -> N
 
 
 @respx.mock
+async def test_unparseable_rows_still_count_against_the_cap(db: Database) -> None:
+    # Regression: credits were charged only for rows we could parse, but FR24 bills every row
+    # it returns, so the meter could fall behind FR24's own count and the cap be overrun.
+    clock = FakeClock(T)
+    async with httpx.AsyncClient() as http:
+        svc = FR24Service(FR24Source(http, clock, "test-key"), db, clock, 1000, 8.0)
+        bad = flight(callsign="RCH453", lat=None)  # no position: dropped by the parser
+        respx.get(POSITIONS_URL).mock(
+            return_value=httpx.Response(200, json={"data": [flight(), bad]})
+        )
+        r = await svc.lookup([], ["RCH452", "RCH453"], "on_demand")
+        assert len(r.flights) == 1
+        assert r.credits == 16.0 and svc.meter.used == 16.0
+
+
+@respx.mock
 async def test_lookup_rate_switch_breaker_and_402(db: Database) -> None:
     clock = FakeClock(T)
     async with httpx.AsyncClient() as http:
