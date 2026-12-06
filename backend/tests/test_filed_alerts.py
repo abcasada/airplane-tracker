@@ -1,5 +1,6 @@
 """Alerts for FAA-filed flights not yet on ADS-B (PLAN.md §10.1c), with synthetic SWIM flights."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -416,3 +417,40 @@ async def test_a_later_filed_eta_updates_the_notification_in_place(app_: Harness
     assert update["sequence_id"] == first["sequence_id"]
     assert update["message"].startswith("ETA 15:15\n")
     assert update["title"].endswith("ETA 15:15")
+
+
+async def test_backtest_counts_filed_flights_and_their_continuation(app_: Harness) -> None:
+    h = app_
+    pid, fid = await setup(h, include_filed=False)
+    await file(h)
+    await file(h, key="ref:900009", acid="RCH999", cancelled=True)  # never counted
+    await file(h, key="ref:900005", acid="RCH555", eta=T0 + 4 * 3600)
+    rt = h.ctx.rt()
+    for i in range(0, 7200, 60):
+        t = T0 + i
+        obs = [Observation(hex="a00001", source="adsb.fi", seen_at=t, pos_time=t, lat=37.0,
+                           lon=-99.0, alt_baro_ft=30000, gs_kt=400, track_deg=0,
+                           callsign="UAL1")]  # fmt: skip
+        if i >= 3720:
+            obs.append(c17(t, lon=-103.0 + i / 3600))
+        rt.recorder.write(SourceBatch("adsb.fi", t, obs))
+    h.clock.t = T0 + 7300
+    r = await h.client.post("/api/filters/backtest", json={
+        "definition": definition(pid, True), "filter_id": fid, "days": 1})  # fmt: skip
+    assert r.status_code == 202, r.text
+    for _ in range(500):
+        job = (await h.client.get(f"/api/filters/backtest/{r.json()['id']}")).json()
+        if job["status"] != "running":
+            break
+        await asyncio.sleep(0.01)
+    assert job["status"] == "done", job
+    res = job["result"]
+    # Draft: RCH123 filed from the first cycle and continued when it appears (one episode),
+    # plus RCH555, filed but never seen.
+    assert res["totals"]["draft"] == {"episodes": 2, "notified": 2, "aircraft": 2}
+    # Saved (filed flights off): the same aircraft, only once it's on ADS-B.
+    assert res["totals"]["saved"] == {"episodes": 1, "notified": 1, "aircraft": 1}
+    assert res["both"] == 1 and res["only_saved"] == []
+    assert [(a["hex"], a["callsign"]) for a in res["only_draft"]] == [
+        (filed_id("ref:900005"), "RCH555")
+    ]
