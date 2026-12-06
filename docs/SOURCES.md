@@ -178,7 +178,8 @@ stops cleanly at the cap. Responses are cached and never exported or committed.
   30 min. Cap enforced per calendar month (UTC); the Sources report shows credits used vs cap,
   has the on/off switch, and can fetch FR24's own 30-day count from `/api/usage`. Origin and
   destination in those answers become the aircraft's route (source "fr24") when no filed plan or
-  free route database knows the flight; FR24 is never asked just for a route. Credits per
+  free route database knows the flight; FR24 is never asked just for a route. Followed aircraft
+  the free feeds lost get a "Look up on FR24" button in the filter's "Following anywhere" list. Credits per
   flight are an estimate (`FR24_CREDITS_PER_FLIGHT`, default 8) until that count calibrates it.
   Design: `docs/PLAN.md` §3.4.
 - **Terms:** FR24 API data is for the subscriber's own use. The app credits Flightradar24 (with a

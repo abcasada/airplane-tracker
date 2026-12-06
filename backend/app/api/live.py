@@ -248,7 +248,11 @@ async def watchlist(ctx: Ctx, _: CurrentUser) -> list[dict[str, Any]]:
             live = {
                 "hex": t.hex, "callsign": t.callsign, "altitude_ft": t.altitude_ft,
                 "on_ground": t.on_ground, "gs_kt": t.gs_kt, "near": f.get("near_description"),
-                "seen_s": round(ectx.now - t.last_seen, 1),
+                "seen_s": round(ectx.now - t.last_seen, 1), "sources": t.sources(ectx.now),
             }  # fmt: skip
-        out.append({**e, "filters": [names.get(i, "?") for i in e["filter_ids"]], "live": live})
+        # Lost: no free source heard it lately (an FR24 position alone doesn't count), so the
+        # UI offers an on-demand FR24 lookup.
+        lost = not any(rt.free_heard(t, ectx.now) for t in tracks)
+        filters = [names.get(i, "?") for i in e["filter_ids"]]
+        out.append({**e, "filters": filters, "live": live, "lost": lost})
     return out

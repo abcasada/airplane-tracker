@@ -516,6 +516,11 @@ async def test_fr24_routes_from_gap_fill_never_leave_the_box(fr24_app: Harness) 
     assert await rt.fr24_gap_fill() == 1
     t = rt.store.get("ae5420")
     assert t is not None and t.route is not None and t.route.source == "fr24"
+    # Only FR24 has it: the watch list still calls it lost (offering an FR24 lookup there).
+    [entry] = (await h.client.get("/api/watch")).json()
+    assert entry["lost"] is True and entry["live"]["sources"] == ["fr24"]
+    r = await h.client.post("/api/fr24/lookup", json={"registration": entry["value"]})
+    assert r.status_code == 200 and r.json()["from_cache"] is True
     # A free source hears it again: recorded, but without anything FR24 reported.
     now = h.clock.now()
     obs = Observation(hex="ae5420", source="adsb.fi", seen_at=now, pos_time=now, lat=38.9,
