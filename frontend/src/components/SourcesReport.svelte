@@ -75,9 +75,13 @@
   }
 
   async function load() {
-    r = await get<Report>('/api/sources')
-    if (r.status.some((s) => s.kind === 'schedule')) {
-      filed = (await get<{ flights: FiledFlight[] }>('/api/sources/swim/flights')).flights
+    try {
+      r = await get<Report>('/api/sources')
+      if (r.status.some((s) => s.kind === 'schedule')) {
+        filed = (await get<{ flights: FiledFlight[] }>('/api/sources/swim/flights')).flights
+      }
+    } catch {
+      // Keep showing the last report; the next refresh tries again.
     }
   }
 

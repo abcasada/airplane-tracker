@@ -120,6 +120,21 @@ Claude recommended these and the user adopted them for the autonomous session
 - **No `route_source` filter field yet**: the route's source shows on the aircraft page only, to
   stay out of `filters/` while it was being changed in parallel. Add a string field reading
   `track.route.source` if you want to filter on it.
+- **"Any active airport/area" are place ids -1/-2** (next to `ANY_VIEWPOINT = 0`). One airport
+  (or area) is picked for the whole filter, so "arriving soon" and its ETA can't be met by two
+  different airports. Negative tests ("is no", "≠") must hold for every active airport. With no
+  active airport, "Arriving soon: no" doesn't match (unknown); change the empty-candidates branch
+  in `CompiledFilter._cond` to flip it.
+- **"Any active viewpoint" still combines values field by field** instead of picking one viewpoint
+  like -1/-2, so existing filters behave as before. Add 0 to `BOUND_PLACES` in `facts.py` to unify.
+- **Episodes stay one per filter × aircraft** (as before), not per place: an aircraft going from
+  airport A to B in one episode doesn't notify twice, and the alert keeps the first matched place.
+  Add the matched place to the key in `AlertManager.process` and the backtest's `_Side.active`.
+- **New blank filters measure notification distances from the matched airport** (else area, else
+  home), so the ETA shows in the title; templates set to "nearest active viewpoint" keep it.
+  `defaultDisplayPlace` in `simple.ts`.
+- **Simple mode "within N min" accepts only `≤`**; a tree using `<` opens in Advanced. Loosen
+  `fromTree` in `simple.ts` if wanted.
 
 ## Suggested next work
 
