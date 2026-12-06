@@ -352,10 +352,43 @@ async def test_gap_fill_only_for_lost_followed_aircraft(fr24_app: Harness) -> No
 
 
 @respx.mock
+async def test_gap_fill_skips_matched_aircraft_unless_switched_on(fr24_app: Harness) -> None:
+    h = fr24_app
+    rt = h.ctx.rt()
+    route = respx.get(POSITIONS_URL).mock(return_value=httpx.Response(200, json={"data": []}))
+    fr = {s["name"]: s for s in (await h.client.get("/api/sources")).json()["status"]}["fr24"]
+    assert fr["gap_fill_matched"] is False  # default: followed aircraft only
+    rt.store.update(
+        Observation(hex="a00001", source="adsb.lol", seen_at=h.clock.now(), callsign="SKW1")
+    )
+    rt.matches = {"a00001": [1]}
+    h.clock.advance(100)  # lost by the free feeds
+    assert await rt.gap_targets(h.clock.now()) == []
+    assert await rt.fr24_gap_fill() == 0 and route.call_count == 0 and rt.lost_matched == {}
+
+    r = await h.client.put("/api/fr24/settings", json={"gap_fill_matched": True})
+    assert r.status_code == 200 and r.json()["gap_fill_matched"] is True
+    # Switching FR24 off and on again in the Sources report keeps the setting.
+    await h.client.put("/api/sources/fr24", json={"enabled": False})
+    await h.client.put("/api/sources/fr24", json={"enabled": True})
+    assert rt.fr24 is not None and rt.fr24.gap_fill_matched is True
+    await rt.fr24_gap_fill()
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["callsigns"] == "SKW1"
+    # It's a source preference, so it's backed up (unlike FR24 data and credits).
+    backup = (await h.client.get("/api/backup")).json()
+    assert backup["settings"]["sources"]["fr24_gap_fill_matched"] is True
+
+    await h.client.put("/api/fr24/settings", json={"gap_fill_matched": False})
+    assert await rt.gap_targets(h.clock.now()) == [] and rt.lost_matched == {}
+
+
+@respx.mock
 async def test_gap_fill_follows_recently_matched_aircraft_for_a_while(fr24_app: Harness) -> None:
     h = fr24_app
     rt = h.ctx.rt()
     route = respx.get(POSITIONS_URL).mock(return_value=httpx.Response(200, json={"data": []}))
+    await h.client.put("/api/fr24/settings", json={"gap_fill_matched": True})
     rt.store.update(
         Observation(hex="a00001", source="adsb.lol", seen_at=h.clock.now(), callsign="SKW1")
     )

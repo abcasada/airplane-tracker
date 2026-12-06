@@ -1,5 +1,5 @@
-"""Flightradar24 as a paid, never-polled source: on-demand lookups and gap-fill for filter
-candidates the free feeds lost.
+"""Flightradar24 as a paid, never-polled source: on-demand lookups and gap-fill for followed
+aircraft (and, when switched on, recently matched ones) the free feeds lost.
 
 Every request passes, in order: the on/off switch, the per-identifier cache (`cache` table,
 namespace `fr24`), the monthly credit cap (`CreditMeter`; gap-fill also stays under the even-pace
@@ -104,6 +104,7 @@ class FR24Service:
         self.clock = clock
         self.credits_per_flight = credits_per_flight
         self.gap_fill_enabled = gap_fill
+        self.gap_fill_matched = False  # setting `sources.fr24_gap_fill_matched`
         self.bucket = TokenBucket(source.max_rate_per_s * BUDGET_FRACTION, 1.0)
         self.breaker = CircuitBreaker()
         self.meter = CreditMeter(monthly_credits)
@@ -293,6 +294,7 @@ class FR24Service:
             "month": self.meter.status(now),
             "credits_per_flight": self.credits_per_flight,
             "gap_fill": self.gap_fill_enabled,
+            "gap_fill_matched": self.gap_fill_matched,
             "lookups": dict(self.counts),
         }
 

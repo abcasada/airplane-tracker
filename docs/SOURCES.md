@@ -172,9 +172,10 @@ stops cleanly at the cap. Responses are cached and never exported or committed.
   includes much military traffic. The community aggregators are unfiltered.
 - **Built 2026-11-17** (mock-tested only): lookups by registration/callsign on
   `/api/live/flight-positions/full` (FR24 can't search by hex), from the aircraft page's "Look up
-  on Flightradar24" and as gap-fill for followed or recently matched aircraft the free feeds lost
-  for 90 s (each every 5 min while found, backing off to 6 h when not; paced to an even share of
-  the month). Cap enforced per calendar month (UTC); the Sources report shows credits used vs cap,
+  on Flightradar24" and as gap-fill for followed aircraft the free feeds lost for 90 s (each every
+  5 min while found, backing off to 6 h when not; paced to an even share of the month). A Sources
+  report checkbox (default off) extends gap-fill to aircraft that matched a filter in the last
+  30 min. Cap enforced per calendar month (UTC); the Sources report shows credits used vs cap,
   has the on/off switch, and can fetch FR24's own 30-day count from `/api/usage`. Credits per
   flight are an estimate (`FR24_CREDITS_PER_FLIGHT`, default 8) until that count calibrates it.
   Design: `docs/PLAN.md` §3.4.

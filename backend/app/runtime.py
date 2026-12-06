@@ -315,6 +315,7 @@ class Runtime:
         self.poller.set_disabled(prefs.disabled)
         if self.fr24 is not None:
             self.fr24.enabled = self.fr24.name not in prefs.disabled
+            self.fr24.gap_fill_matched = prefs.fr24_gap_fill_matched
         if self.swim is not None:
             self.swim.set_enabled(SWIM_NAME not in prefs.disabled)
 
@@ -345,21 +346,22 @@ class Runtime:
             await asyncio.sleep(GAP_FILL_TICK_S)
 
     @staticmethod
-    def _free_heard(t: Track | None, now: float) -> bool:
+    def free_heard(t: Track | None, now: float) -> bool:
         """Whether a free source (anything but FR24) heard it recently."""
         return t is not None and any(
             s != "fr24" and now - ts <= LOST_AFTER_S for s, ts in t.heard_by.items()
         )
 
     async def gap_targets(self, now: float) -> list[GapTarget]:
-        """Filter candidates the free feeds lost: followed aircraft (`watch.py`), and aircraft
-        that matched a filter in the last 30 min."""
+        """Filter candidates the free feeds lost: followed aircraft (`watch.py`) and, only when
+        the `fr24_gap_fill_matched` setting is on, aircraft that matched a filter in the last
+        30 min."""
         out: list[GapTarget] = []
         watched: set[str] = set()
         for e in self.watch.entries.values():
             watched |= e.hexes
             tracks = [t for h in sorted(e.hexes) if (t := self.store.get(h)) is not None]
-            if any(self._free_heard(t, now) for t in tracks):
+            if any(self.free_heard(t, now) for t in tracks):
                 continue
             reg = e.value if e.kind == "reg" else None
             for h in sorted(e.hexes):
@@ -370,6 +372,9 @@ class Runtime:
                 reg = reg or (await self.enricher.lookup(h)).registration
             cs = max(tracks, key=lambda t: t.last_seen).callsign if tracks else None
             out.append(GapTarget(f"watch:{e.kind}:{e.value}", reg, cs))
+        if self.fr24 is None or not self.fr24.gap_fill_matched:
+            self.lost_matched.clear()
+            return out[:MAX_GAP_TARGETS]
         for hex_ in self.matches:
             t = self.store.get(hex_)
             if t is not None and (t.registration or t.callsign):
@@ -379,7 +384,7 @@ class Runtime:
         for hex_, (reg, cs, at) in list(self.lost_matched.items()):
             if now - at > FR24_FOLLOW_MATCHED_S:
                 del self.lost_matched[hex_]
-            elif hex_ not in watched and not self._free_heard(self.store.get(hex_), now):
+            elif hex_ not in watched and not self.free_heard(self.store.get(hex_), now):
                 out.append(GapTarget(f"hex:{hex_}", reg, cs))
         return out[:MAX_GAP_TARGETS]
 

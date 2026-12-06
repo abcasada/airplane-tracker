@@ -164,7 +164,8 @@ async def toggle_source(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such source")
     prefs = SourcePrefs.model_validate(await ctx.db.get_json("sources", {}))
     off = [n for n in prefs.disabled if n != name] + ([] if body.enabled else [name])
-    await ctx.db.set_json("sources", SourcePrefs(disabled=off).model_dump())
+    prefs = prefs.model_copy(update={"disabled": off})
+    await ctx.db.set_json("sources", prefs.model_dump())
     await ctx.db.audit(ctx.clock.now(), user.username, "sources.toggle", {name: body.enabled})
     await rt.reload_sources()
     return {"name": name, "enabled": body.enabled}
