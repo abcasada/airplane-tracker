@@ -39,8 +39,12 @@
         <h1 class="mono">{a.callsign || a.registration || a.hex}</h1>
         {#if a.military}<span class="badge mil">MILITARY</span>{/if}
       </div>
-      <AircraftPhoto hex={a.hex} />
-      <p>{a.type_desc || a.type_code || 'Unknown type'} · {a.registration ?? ''} · <a href={`#/aircraft/${a.hex}`} class="mono">{a.hex}</a></p>
+      {#if a.filed_key && !a.adsb_seen_at}
+        <p>{a.type_desc || a.type_code || 'Unknown type'} · {a.registration ?? ''} · <span class="badge">filed</span> FAA flight plan, not seen on ADS-B</p>
+      {:else}
+        <AircraftPhoto hex={a.hex} />
+        <p>{a.type_desc || a.type_code || 'Unknown type'} · {a.registration ?? ''} · <a href={`#/aircraft/${a.hex}`} class="mono">{a.hex}</a></p>
+      {/if}
       <p class="small">
         Filter <a href={`#/filters/${a.filter_id}`}>{a.filter_name}</a>
         {#if a.mode === 'shadow'}<span class="badge">shadow</span>{/if}

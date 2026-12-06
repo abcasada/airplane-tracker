@@ -237,6 +237,8 @@ async def test_opt_in_off_means_no_filed_alerts(app_: Harness) -> None:
                                json={"definition": definition(pid, False)})).json()  # fmt: skip
     assert off["filed_available"] is True
     assert off["filed_count"] == 0 and off["filed_matches"] == []
+    assert off["filed_candidates"] == 1  # still listed, so "why not?" can explain it
+    assert off["filed_waiting"][0]["key"] == "ref:900001"
     on = (await h.client.post("/api/filters/preview",
                               json={"definition": definition(pid, True)})).json()  # fmt: skip
     assert on["filed_candidates"] == 1 and on["filed_count"] == 1

@@ -150,11 +150,12 @@ async def preview(body: PreviewBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
     home = rt.home()
     display = places.get(body.definition.display_place_id or -1) or home
     matching.sort(key=lambda f: (f.get("distance_nm", display.id) if display else None) or 1e9)
-    # Filed flights not on ADS-B yet, only when the filter opts in (PLAN.md §10.1c).
-    filed = await rt.filed_facts(ectx) if body.definition.include_filed else []
+    # Filed flights not on ADS-B yet (PLAN.md §10.1c): listed for "why not?", matched only when
+    # the filter opts in.
+    filed = await rt.filed_facts(ectx)
     filed_matching = [
         f for f in filed
-        if compiled.valid and compiled.matches(f)
+        if body.definition.include_filed and compiled.valid and compiled.matches(f)
         and not (body.filter_id is not None
                  and is_excluded(rt.exclusions, body.filter_id, f, ectx.now))
     ]  # fmt: skip
@@ -165,6 +166,15 @@ async def preview(body: PreviewBody, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
         "filed_matches": [
             filed_summary(f, display, rt.filed_matches.get(f.hex, []))
             for f in filed_matching[:PREVIEW_LIMIT]
+        ],
+        "filed_waiting": [
+            {
+                "key": f.flight.key,
+                "callsign": f.flight.acid,
+                "type_code": f.get("type_code"),
+                "text": fmt.filed_texts(f, display)[0],
+            }
+            for f in filed[:PREVIEW_LIMIT]
         ],
         "summary": describe(body.definition, places),
         "errors": compiled.errors,

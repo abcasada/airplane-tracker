@@ -150,6 +150,8 @@ export interface FilterDefinition {
   root: Group
   display_place_id: number | null
   notify: NotifySettings
+  /** Also evaluate FAA-filed flights no live source has seen yet (PLAN.md §10.1c). */
+  include_filed?: boolean
 }
 
 export interface FilterIn {
@@ -231,6 +233,32 @@ export interface PreviewResult {
   excluded: number
   matches: AircraftSummary[]
   funnel: FunnelStep[]
+  filed_available?: boolean
+  filed_candidates?: number
+  filed_count?: number
+  filed_matches?: FiledMatch[]
+  filed_waiting?: { key: string; callsign: string; type_code: string | null; text: string }[]
+}
+
+/** A flight filed with the FAA that no live source has seen yet. */
+export interface FiledMatch {
+  key: string
+  id: string
+  callsign: string
+  registration: string | null
+  hex: string | null
+  type_code: string | null
+  type_desc: string | null
+  operator: string | null
+  military: boolean
+  origin: string | null
+  destination: string | null
+  departure_time: number | null
+  arrival_time: number | null
+  status: string | null
+  text: string
+  route: string
+  filters: number[]
 }
 
 export interface ExplainNode {
@@ -265,6 +293,8 @@ export interface Alert {
   title: string | null
   photo_url: string | null
   feedback: 'up' | 'down' | null
+  filed_key?: string | null
+  adsb_seen_at?: number | null
 }
 
 let idCounter = 0

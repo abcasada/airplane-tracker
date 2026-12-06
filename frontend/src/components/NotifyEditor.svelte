@@ -20,6 +20,11 @@
 
 <div class="stack">
   <label class="check"><input type="checkbox" bind:checked={n.enabled} /> Send notifications for this filter</label>
+  <label class="check" title="Needs FAA SWIM (Settings → Sources). Conditions on position, height, prediction and history are unknown for these flights, so put 'Filed to arrive here' next to them in an 'any of' group.">
+    <input type="checkbox" bind:checked={definition.include_filed} />
+    Also alert on filed flights not yet seen on ADS-B
+    <span class="hint">FAA flight plans to or from your airports, hours ahead (e.g. "C-17 RCH123 filed into your airport, ETA 14:20"); the same notification updates when the aircraft shows up</span>
+  </label>
 
   {#if n.enabled}
     <fieldset class="when">

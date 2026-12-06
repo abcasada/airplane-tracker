@@ -20,6 +20,7 @@
     type AircraftSummary,
     type Condition,
     type ExplainNode,
+    type FiledMatch,
     type Filter,
     type FilterDefinition,
     type FilterIn,
@@ -40,7 +41,14 @@
   let previewBusy = $state(false)
   let inRange = $state<AircraftSummary[]>([])
   let whyHex = $state('')
-  let why = $state<{ matches: boolean; explanation: ExplainNode; aircraft: AircraftSummary; errors: string[] } | null>(null)
+  let why = $state<{
+    matches: boolean
+    explanation: ExplainNode
+    aircraft?: AircraftSummary
+    filed?: FiledMatch
+    note?: string
+    errors: string[]
+  } | null>(null)
   let tab = $state<'build' | 'preview'>('build')
   let history = $state<{ id: number; version: number; name: string; note: string; created_at: number; summary: string }[] | null>(null)
 
@@ -140,7 +148,9 @@
     whyHex = hex
     try {
       const definition = cleanDefinition($state.snapshot(draft.definition) as FilterDefinition)
-      why = await post('/api/filters/explain', { definition, hex })
+      // Filed flights not on ADS-B yet are picked as "filed:<key>".
+      const body = hex.startsWith('filed:') ? { definition, filed: hex.slice(6) } : { definition, hex }
+      why = await post('/api/filters/explain', body)
       if (switchTab) tab = 'preview'
     } catch (e) {
       why = null
@@ -315,6 +325,26 @@
                 <p class="muted small">Nothing matches at the moment.</p>
               {/each}
             </div>
+            {#if draft.definition.include_filed}
+              <h3 class="sub">Filed, not on ADS-B yet <span class="badge accent">{preview.filed_count ?? 0}</span></h3>
+              {#if !preview.filed_available}
+                <p class="muted small">FAA SWIM isn't set up, so there are no filed flights (docs/SOURCES.md).</p>
+              {/if}
+              <div class="list">
+                {#each preview.filed_matches ?? [] as f (f.key)}
+                  <button class="filed" onclick={() => explain(`filed:${f.key}`)}>
+                    <strong class="mono">📋 {f.callsign}</strong>
+                    {f.type_desc || f.type_code || ''}{f.military ? ' · MIL' : ''}
+                    <span class="small">{f.text}</span>
+                    <span class="muted small">{f.route}</span>
+                  </button>
+                {:else}
+                  {#if preview.filed_available}
+                    <p class="muted small">No filed flight matches ({preview.filed_candidates ?? 0} waiting).</p>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
           {:else}
             <p class="muted">Loading…</p>
           {/if}
@@ -327,14 +357,26 @@
                 {a.callsign || a.registration || a.hex} · {a.type_code ?? '?'}{a.distance_nm != null ? ` · ${a.distance_nm.toFixed(0)} nm` : ''}{a.military ? ' · MIL' : ''}
               </option>
             {/each}
+            {#if preview?.filed_waiting?.length}
+              <optgroup label="Filed, not on ADS-B yet">
+                {#each preview.filed_waiting as f (f.key)}
+                  <option value={`filed:${f.key}`}>📋 {f.callsign} · {f.type_code ?? '?'} · {f.text}</option>
+                {/each}
+              </optgroup>
+            {/if}
           </select>
           {#if why}
             <div class="why">
               <p>
-                <strong>{why.aircraft.callsign || why.aircraft.hex}</strong>
+                {#if why.aircraft}
+                  <strong>{why.aircraft.callsign || why.aircraft.hex}</strong>
+                {:else if why.filed}
+                  <strong>📋 {why.filed.callsign}</strong> <span class="small">{why.filed.text}</span>
+                {/if}
                 {#if why.matches}<span class="badge ok">matches</span>{:else}<span class="badge danger">doesn't match</span>{/if}
-                <a class="small" href={`#/aircraft/${why.aircraft.hex}`}>details</a>
+                {#if why.aircraft}<a class="small" href={`#/aircraft/${why.aircraft.hex}`}>details</a>{/if}
               </p>
+              {#if why.note}<p class="muted small">{why.note}</p>{/if}
               <ExplainTree node={why.explanation} />
             </div>
           {/if}
@@ -368,6 +410,14 @@
 {/if}
 
 <style>
+  .filed {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    align-items: baseline;
+    text-align: left;
+    width: 100%;
+  }
   .editor {
     display: flex;
     flex-direction: column;
