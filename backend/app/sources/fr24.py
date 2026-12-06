@@ -204,6 +204,8 @@ class FR24Source:
         self.http = http
         self.clock = clock
         self.api_key = api_key
+        # Rows in the last positions answer, parseable or not: FR24 bills for each of them.
+        self.last_rows = 0
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -241,7 +243,11 @@ class FR24Source:
             params["registrations"] = ",".join(regs)
         if css:
             params["callsigns"] = ",".join(css)
-        return parse_positions(await self._get(POSITIONS_URL, params))
+        self.last_rows = 0
+        payload = await self._get(POSITIONS_URL, params)
+        flights = parse_positions(payload)
+        self.last_rows = len(payload.get("data") or [])  # parse_positions checked the shape
+        return flights
 
     async def fetch_usage(self, period: str = "30d") -> list[dict[str, Any]]:
         """Credits FR24 itself counted per endpoint over a rolling period (24h, 7d, 30d, 1y)."""
