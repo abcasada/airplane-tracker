@@ -374,3 +374,35 @@ async def test_gap_fill_follows_recently_matched_aircraft_for_a_while(fr24_app: 
     assert route.call_count == 2
     h.clock.advance(1800)
     assert await rt.gap_targets(h.clock.now()) == [] and rt.lost_matched == {}
+
+
+@respx.mock
+async def test_gap_fill_falls_back_to_callsign_when_registration_is_unusable(
+    fr24_app: Harness,
+) -> None:
+    # Regression: the target was planned by callsign (FR24 can't take this registration) but
+    # the request sent only the registration, so the aircraft was never looked up at all.
+    h = fr24_app
+    rt = h.ctx.rt()
+    await h.ctx.db.execute(
+        "INSERT INTO aircraft_db(icao, reg, type_code) VALUES ('ae5420', 'N 5140/X', 'C17')"
+    )
+    body = {
+        "name": "Follow",
+        "definition": {"root": {"mode": "all", "children": [
+            {"type": "cond", "id": "a", "field": "hex", "op": "eq", "value": "ae5420"},
+        ]}},
+    }  # fmt: skip
+    assert (await h.client.post("/api/filters", json=body)).status_code == 201
+    route = respx.get(POSITIONS_URL).mock(
+        side_effect=lambda _req: httpx.Response(
+            200, json={"data": [flight(timestamp=iso(h.clock.now() - 2))]}
+        )
+    )
+    rt.store.update(
+        Observation(hex="ae5420", source="adsb.fi", seen_at=h.clock.now(), callsign="RCH452")
+    )
+    h.clock.advance(120)
+    assert await rt.fr24_gap_fill() == 1
+    params = route.calls[0].request.url.params
+    assert params["callsigns"] == "RCH452" and "registrations" not in params

@@ -60,6 +60,7 @@ from app.predict.arrival import Runway, runways_for
 from app.predict.engine import MIN_CYCLE_S, PredictionSettings, PredictionState, Predictor
 from app.replay.backtest import Backtester
 from app.sources.base import SourceBatch
+from app.sources.fr24 import valid_registration
 from app.sources.registry import build_sources
 from app.sources.swim import NAME as SWIM_NAME
 from app.sources.swim import normalize_acid
@@ -393,8 +394,10 @@ class Runtime:
         due = self.gap_filler.due(await self.gap_targets(now), now)
         if not due:
             return 0
-        regs = [t.registration for t in due if t.registration]
-        css = [t.callsign for t in due if not t.registration and t.callsign]
+        # Same choice as `GapFiller.due`: the registration when FR24 accepts it, else the callsign.
+        by_reg = [t for t in due if t.registration and valid_registration(t.registration)]
+        regs = [t.registration for t in by_reg if t.registration]
+        css = [t.callsign for t in due if t.callsign and t not in by_reg]
         try:
             res = await svc.lookup(regs, css, "gap_fill")
         except LookupRefusedError as e:
