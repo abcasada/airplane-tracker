@@ -136,7 +136,7 @@
   </div>
   {#if r && win}
     <div class="table-wrap">
-      <table class="data">
+      <table class="data stack">
         <thead>
           <tr><th>Source</th><th>Status</th><th>Use vs budget</th><th>Aircraft seen</th><th>Only this source</th></tr>
         </thead>
@@ -145,12 +145,12 @@
             {@const s = statusByName.get(name)}
             {@const [seen, unique] = cell(win, name)}
             <tr>
-              <td>
+              <td data-label="Source">
                 {name}{#if s?.kind === 'receiver'} <span class="muted small">(your receiver)</span>{/if}
                 {#if s?.kind === 'lookup'} <span class="muted small">(paid, lookups only)</span>{/if}
                 {#if s?.kind === 'schedule'} <span class="muted small">(flight plans)</span>{/if}
               </td>
-              <td>
+              <td data-label="Status">
                 {#if !s}<span class="muted">not configured</span>
                 {:else if s.swim}
                   {@const st = swimState(s.swim, s.enabled)}
@@ -166,7 +166,7 @@
                   </div>
                 {/if}
               </td>
-              <td class="small">
+              <td class="small" data-label="Use vs budget">
                 {#if s?.swim}
                   {swimUsage(s.swim)}
                   <div class="muted">
@@ -208,10 +208,10 @@
                 {:else}—{/if}
               </td>
               {#if s?.kind === 'schedule'}
-                <td class="muted">—</td><td class="muted">—</td>
+                <td class="muted" data-label="Aircraft seen">—</td><td class="muted" data-label="Only this source">—</td>
               {:else}
-                <td>{seen.toLocaleString()}</td>
-                <td>
+                <td data-label="Aircraft seen">{seen.toLocaleString()}</td>
+                <td data-label="Only this source">
                   <strong>{unique.toLocaleString()}</strong>
                   {#if seen}<span class="muted small">({Math.round((100 * unique) / seen)}%)</span>{/if}
                 </td>
@@ -285,6 +285,18 @@
 </div>
 
 <style>
+  /* On a phone, each source becomes a stacked card instead of a 5-column row. */
+  @media (max-width: 640px) {
+    table.stack thead { display: none; }
+    table.stack, table.stack tbody, table.stack tr, table.stack td { display: block; width: auto; }
+    table.stack tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
+    table.stack td { border: none; padding: 3px 0; overflow-wrap: anywhere; }
+    table.stack td::before {
+      content: attr(data-label); display: block; color: var(--text-muted); font-size: 0.75rem;
+    }
+    table.stack td:first-child { font-weight: 600; }
+    table.stack td:first-child::before { content: none; }
+  }
   .segmented {
     display: inline-flex;
     border: 1px solid var(--border);
