@@ -9,8 +9,9 @@ A filter with no enabled conditions matches nothing, so a blank filter can't spa
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,7 +19,15 @@ import regex
 
 from app.places.models import Place
 
-from .facts import ANY_VIEWPOINT, Facts
+from .facts import (
+    ANY_PLACE_ROLE,
+    ANY_PLACE_TEXT,
+    ANY_VIEWPOINT,
+    BOUND_PLACES,
+    Binding,
+    Facts,
+    is_any_place,
+)
 from .fields import FIELDS, OPS_BY_TYPE, FieldDef
 from .models import Condition, FilterDefinition, Group
 
@@ -153,12 +162,19 @@ class PreparedCond:
     cond: Condition
     fd: FieldDef
     test: Callable[[Any], bool]
+    # "Any active airport/area" this condition names, if any.
+    any_place: int | None = None
+    # A negative test ("is no", "is not", …) on any active airport/area means "for none of them",
+    # so it's tested against every candidate and doesn't pick the place.
+    universal: bool = False
 
 
 @dataclass
 class PreparedGroup:
     group: Group
     children: list[PreparedCond | PreparedGroup]
+    # Pseudo places this group picks a concrete place for (the root and "none of" groups).
+    owned: tuple[int, ...] = ()
 
 
 Prepared = PreparedCond | PreparedGroup
@@ -171,9 +187,16 @@ def _prepare(node: Condition | Group, places: dict[int, Place], errors: list[str
     if fd is None:
         errors.append(f"Unknown field '{node.field}'")
         return PreparedCond(node, _unknown_field(node.field), lambda _v: False)
-    if fd.place and node.place == ANY_VIEWPOINT:
-        if fd.aggregate is None or (fd.place_roles and "viewpoint" not in fd.place_roles):
-            errors.append(f"'{fd.label}' can't use 'any active viewpoint'")
+    any_place: int | None = None
+    if fd.place and is_any_place(node.place):
+        assert node.place is not None
+        role = ANY_PLACE_ROLE[node.place]
+        if (fd.place_roles and role not in fd.place_roles) or (
+            node.place == ANY_VIEWPOINT and fd.aggregate is None
+        ):
+            errors.append(f"'{fd.label}' can't use '{ANY_PLACE_TEXT[node.place]}'")
+        if node.place in BOUND_PLACES:
+            any_place = node.place
     elif fd.place:
         place = places.get(node.place) if node.place is not None else None
         if place is None:
@@ -185,7 +208,29 @@ def _prepare(node: Condition | Group, places: dict[int, Place], errors: list[str
     except FilterError as e:
         errors.append(str(e))
         test = _never
-    return PreparedCond(node, fd, test)
+    universal = any_place is not None and (node.op in NEGATIVE_OPS or node.op == "is_false")
+    return PreparedCond(node, fd, test, any_place, universal)
+
+
+def _scope_places(node: Prepared) -> set[int]:
+    """Pseudo places named by positive conditions in this scope, not inside nested "none of"
+    groups (those pick their own)."""
+    if isinstance(node, PreparedCond):
+        return {node.any_place} if node.any_place is not None and not node.universal else set()
+    out: set[int] = set()
+    for c in node.children:
+        if not (isinstance(c, PreparedGroup) and c.group.mode == "none"):
+            out |= _scope_places(c)
+    return out
+
+
+def _assign_scopes(node: Prepared, is_root: bool) -> None:
+    if isinstance(node, PreparedCond):
+        return
+    if is_root or node.group.mode == "none":
+        node.owned = tuple(sorted(_scope_places(node), reverse=True))
+    for c in node.children:
+        _assign_scopes(c, False)
 
 
 def _never(_v: Any) -> bool:
@@ -197,12 +242,21 @@ def _unknown_field(key: str) -> FieldDef:
 
 
 class CompiledFilter:
+    """Pseudo places "any active airport" / "any active area" pick one concrete place per scope:
+    the filter matches if some active place makes it match, with every condition that names the
+    pseudo place tested against that same place. The root is one scope; each "none of" group is
+    its own (it means "for no active airport, …"); a negative test on one condition ("is no",
+    "is not", "≠", "is unknown", …) holds only if it holds for every active place of the role.
+    Candidates are tried nearest first, so the reported place is the nearest one that matched.
+    """
+
     def __init__(self, definition: FilterDefinition, places: dict[int, Place]) -> None:
         self.definition = definition
         self.places = places
         self.errors: list[str] = []
         root = _prepare(definition.root, places, self.errors)
         assert isinstance(root, PreparedGroup)
+        _assign_scopes(root, True)
         self.root = root
 
     @property
@@ -211,60 +265,145 @@ class CompiledFilter:
 
     # ---- evaluation ------------------------------------------------------------------------
 
-    def _eval(self, node: Prepared, facts: Facts) -> bool | None:
+    @staticmethod
+    def _bindings(owned: tuple[int, ...], facts: Facts, outer: Binding) -> Iterator[Binding]:
+        if not owned:
+            yield outer
+            return
+        options: list[list[int | None]] = [[*facts.candidates(s)] or [None] for s in owned]
+        for combo in itertools.product(*options):
+            b = dict(outer)
+            for s, pid in zip(owned, combo, strict=True):
+                if pid is None:
+                    b.pop(s, None)
+                else:
+                    b[s] = pid
+            yield b
+
+    def _cond(self, node: PreparedCond, facts: Facts, b: Binding) -> tuple[bool, Any, int | None]:
+        """(result, value, concrete place for any active airport/area)."""
+        c = node.cond
+        if not node.fd.place:
+            v = facts.get(c.field)
+            return node.test(v), v, None
+        s = node.any_place
+        if s is None:
+            v = facts.get(c.field, c.place)
+            return node.test(v), v, None
+        if node.universal:
+            ids = facts.candidates(s)
+            for pid in ids:
+                v = facts.get(c.field, pid)
+                if not node.test(v):
+                    return False, v, pid
+            if not ids:
+                return node.test(None), None, None
+            return True, facts.get(c.field, ids[0]), None
+        bound = b.get(s)
+        v = facts.get(c.field, bound) if bound is not None else None
+        return node.test(v), v, bound
+
+    def _eval(self, node: Prepared, facts: Facts, b: Binding) -> bool | None:
         """True/False, or None for an empty or disabled node (neutral)."""
         if isinstance(node, PreparedCond):
-            if not node.cond.enabled:
-                return None
-            return node.test(facts.get(node.cond.field, node.cond.place if node.fd.place else None))
+            return self._cond(node, facts, b)[0] if node.cond.enabled else None
         if not node.group.enabled:
             return None
-        results = [r for c in node.children if (r := self._eval(c, facts)) is not None]
+        if node.group.mode == "none":
+            r, _ = self._scope(node, facts, b, "any")
+            return None if r is None else not r
+        return self._combine(node, facts, b, node.group.mode)
+
+    def _combine(self, node: PreparedGroup, facts: Facts, b: Binding, mode: str) -> bool | None:
+        results = [r for c in node.children if (r := self._eval(c, facts, b)) is not None]
         if not results:
             return None
-        if node.group.mode == "all":
-            return all(results)
-        if node.group.mode == "any":
-            return any(results)
-        return not any(results)
+        return all(results) if mode == "all" else any(results)
+
+    def _scope(
+        self, node: PreparedGroup, facts: Facts, outer: Binding, mode: str
+    ) -> tuple[bool | None, Binding]:
+        """Whether some choice of the group's own pseudo places makes it true, and that choice
+        (or the first one tried, if none does)."""
+        result: bool | None = None
+        first: Binding | None = None
+        for b in self._bindings(node.owned, facts, outer):
+            first = b if first is None else first
+            r = self._combine(node, facts, b, mode)
+            if r is True:
+                return True, b
+            if r is False:
+                result = False
+        return result, first if first is not None else outer
+
+    def _root(self, facts: Facts) -> tuple[bool | None, Binding]:
+        root = self.root
+        if not root.group.enabled:
+            return None, {}
+        if root.group.mode == "none":
+            return self._eval(root, facts, {}), {}
+        return self._scope(root, facts, {}, root.group.mode)
 
     def matches(self, facts: Facts) -> bool:
         if self.errors:
             return False
-        return self._eval(self.root, facts) is True
+        return self._root(facts)[0] is True
+
+    def bound_places(self, facts: Facts) -> Binding:
+        """The concrete place each "any active airport/area" matched, for a matching aircraft."""
+        if self.errors:
+            return {}
+        r, b = self._root(facts)
+        return b if r is True else {}
+
+    def _explain_binding(self, facts: Facts) -> Binding:
+        r, b = self._root(facts)
+        if r is True or not self.root.owned or self.root.group.mode == "none":
+            return b
+        # Why not: show the place that came closest (most top-level conditions passing).
+        return max(
+            self._bindings(self.root.owned, facts, {}),
+            key=lambda x: sum(self._eval(c, facts, x) is True for c in self.root.children),
+        )
 
     def explain(self, facts: Facts) -> dict[str, Any]:
-        return self._explain(self.root, facts)
+        return self._explain(self.root, facts, self._explain_binding(facts))
 
-    def _explain(self, node: Prepared, facts: Facts) -> dict[str, Any]:
+    def _explain(self, node: Prepared, facts: Facts, b: Binding) -> dict[str, Any]:
         if isinstance(node, PreparedCond):
             c = node.cond
-            place = c.place if node.fd.place else None
-            value = facts.get(c.field, place)
+            result, value, pid = self._cond(node, facts, b)
             return {
                 "id": c.id,
                 "type": "cond",
-                "text": describe_condition(c, self.places),
+                "text": describe_condition(c, self.places, pid),
                 "value": value if not isinstance(value, frozenset) else sorted(value),
-                "result": node.test(value) if c.enabled else None,
+                "result": result if c.enabled else None,
                 "enabled": c.enabled,
+                "place_id": pid,
             }
+        inner = b
+        if node.group.mode == "none" and node.owned and node.group.enabled:
+            _, inner = self._scope(node, facts, b, "any")
         return {
             "id": node.group.id,
             "type": "group",
             "mode": node.group.mode,
             "enabled": node.group.enabled,
-            "result": self._eval(node, facts),
-            "children": [self._explain(ch, facts) for ch in node.children],
+            "result": self._eval(node, facts, b),
+            "children": [self._explain(ch, facts, inner) for ch in node.children],
         }
 
     def funnel(self, facts_list: list[Facts]) -> list[dict[str, Any]]:
         """For an "all" root: how many aircraft remain after each condition, in order.
-        For "any"/"none" roots: how many each top-level condition matches on its own."""
+        For "any"/"none" roots: how many each top-level condition matches on its own.
+        With "any active airport/area", an aircraft remains while some place passes every
+        condition so far."""
         steps: list[dict[str, Any]] = [
             {"id": None, "text": "Aircraft in range", "count": len(facts_list)}
         ]
-        remaining = list(facts_list)
+        owned = self.root.owned
+        alive = [(f, list(self._bindings(owned, f, {}))) for f in facts_list]
         for child in self.root.children:
             text = (
                 describe_condition(child.cond, self.places)
@@ -272,11 +411,15 @@ class CompiledFilter:
                 else describe_group(child.group, self.places)
             )
             if self.root.group.mode == "all":
-                kept = [f for f in remaining if self._eval(child, f) is not False]
-                remaining = kept
+                kept = []
+                for f, bs in alive:
+                    ok = [b for b in bs if self._eval(child, f, b) is not False]
+                    if ok:
+                        kept.append((f, ok))
+                alive = kept
                 steps.append({"id": _node_id(child), "text": text, "count": len(kept)})
             else:
-                n = sum(1 for f in facts_list if self._eval(child, f) is True)
+                n = sum(1 for f, bs in alive if any(self._eval(child, f, b) is True for b in bs))
                 steps.append({"id": _node_id(child), "text": text, "count": n})
         return steps
 
@@ -309,14 +452,27 @@ def _fmt_value(v: Any) -> str:
     return str(v)
 
 
-def describe_condition(c: Condition, places: dict[int, Place]) -> str:
+def place_label(p: Place | None) -> str:
+    if p is None:
+        return "?"
+    code = p.airport_icao
+    return f"{p.name} ({code})" if code and code not in p.name.upper() else p.name
+
+
+def describe_condition(c: Condition, places: dict[int, Place], bound: int | None = None) -> str:
+    """`bound`: the concrete place an "any active airport/area" condition was tested against."""
     fd = FIELDS.get(c.field)
     if fd is None:
         return f"unknown field {c.field}"
     label = fd.label
     if fd.place:
-        p = places.get(c.place) if c.place is not None else None
-        where = "any active viewpoint" if c.place == ANY_VIEWPOINT else (p.name if p else "?")
+        if is_any_place(c.place):
+            assert c.place is not None
+            where = ANY_PLACE_TEXT[c.place]
+            if bound is not None:
+                where += f": {place_label(places.get(bound))}"
+        else:
+            where = place_label(places.get(c.place) if c.place is not None else None)
         label = f"{label} ({'from ' if fd.key != 'inside_area' else ''}{where})"
     unit = f" {fd.unit}" if fd.unit and fd.unit not in ("°", "h") else (fd.unit or "")
     if c.op == "is_true":

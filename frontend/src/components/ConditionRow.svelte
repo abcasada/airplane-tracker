@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    anyPlacesFor,
     catalog,
     defaultOp,
     fieldGroups,
@@ -109,8 +110,8 @@
 
     {#if fd?.place}
       <select bind:value={cond.place} aria-label="Place" class="place-select">
-        {#if fd.any_viewpoint}<option value={0}>Any active viewpoint</option>{/if}
-        {#if places.length === 0 && !fd.any_viewpoint}<option value={null}>No suitable place yet</option>{/if}
+        {#each anyPlacesFor(fd, cond.place) as a (a.id)}<option value={a.id}>{a.label}</option>{/each}
+        {#if places.length === 0 && anyPlacesFor(fd, cond.place).length === 0}<option value={null}>No suitable place yet</option>{/if}
         {#each places as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
       </select>
     {/if}

@@ -1,9 +1,13 @@
 """Notification text. Templates use {placeholders}; no attribute access or code, by design."""
 
 import re
+from datetime import datetime
 
 from app import geo
 from app.filters.facts import LiveFacts
+from app.filters.fields import _same_airport
+from app.filters.filed import FiledFacts, flight_of
+from app.ingest.swimstore import FiledFlight
 from app.places.models import Place
 from app.predict.engine import prediction_for
 
@@ -32,12 +36,15 @@ TEMPLATE_KEYS = {
     "eta": "Predicted arrival or visibility, e.g. 'in ~4 min' (empty if not predicted)",
     "near": "Where it is relative to the nearest airport, e.g. '12 nm SW of Dover AFB (KDOV)'",
     "event": "For take-off/landing notifications, e.g. 'took off from Salina Regional (KSLN)'",
+    "filed": "FAA flight plan, e.g. 'filed into Dover AFB (KDOV), ETA 14:20' (empty without one)",
+    "filed_route": "Flight plan route and times, e.g. 'KDEN → KDOV · departs 12:05 · ETA 14:20'",
 }
 
 # Beyond this from the display place, the title says where the aircraft is instead.
 FAR_NM = 100.0
 
 DEFAULT_TITLE = "✈ {aircraft} · {distance} {direction} of {place}"
+FILED_TITLE = "📋 {aircraft} {callsign} {filed}"
 
 
 def fmt_alt(ft: float | None, on_ground: bool = False) -> str:
@@ -60,8 +67,21 @@ def _vertical(rate: float | None) -> str:
     return "level"
 
 
+def _outbound(f: FiledFlight, place: Place | None) -> bool:
+    """The display place is this plan's departure airport (and not also its arrival)."""
+    return (
+        place is not None and place.role == "airport"
+        and _same_airport(f.origin, place) and not _same_airport(f.destination, place)
+    )  # fmt: skip
+
+
 def eta_seconds(facts: LiveFacts, place: Place | None) -> float | None:
-    """Predicted seconds until the display place's event (visible/entry/arrival), if any."""
+    """Predicted seconds until the display place's event (visible/entry/arrival), if any. For a
+    filed flight not on ADS-B yet: until its filed arrival."""
+    if isinstance(facts, FiledFacts):
+        f = facts.flight
+        arr = f.arrival_time
+        return None if arr is None or _outbound(f, place) else arr - facts.ctx.now
     if place is None:
         return None
     pred = prediction_for(facts.track, place.id)
@@ -77,7 +97,56 @@ def fmt_eta(eta_s: float | None) -> str:
         return "now"
     if eta_s < 90:
         return f"in ~{round(eta_s / 10) * 10:.0f} s"
+    if eta_s >= 5400:
+        return f"in ~{round(eta_s / 3600, 1):g} h"
     return f"in ~{round(eta_s / 60):.0f} min"
+
+
+def _clock(t: float, facts: LiveFacts) -> str:
+    """Local time; with the weekday when it isn't today."""
+    tz = facts.ctx.tz
+    d, today = datetime.fromtimestamp(t, tz), datetime.fromtimestamp(facts.ctx.now, tz)
+    return d.strftime("%H:%M" if d.date() == today.date() else "%a %H:%M")
+
+
+def _airport_label(code: str, facts: LiveFacts) -> str:
+    """Your place's name when it's one of your airports, else the airport's name; plus code."""
+    name = next(
+        (p.name for p in facts.ctx.places.values()
+         if p.role == "airport" and _same_airport(code, p)),
+        None,
+    )  # fmt: skip
+    if name is None:
+        store = facts.ctx.extras.get("swim")
+        ref = store.airports.get(code) if store is not None else None
+        name = ref.name if ref is not None else None
+    return f"{name} ({code})" if name else code
+
+
+def filed_texts(facts: LiveFacts, place: Place | None) -> tuple[str, str]:
+    """('filed into Dover AFB (KDOV), ETA 14:20', 'KDEN → KDOV · departs 12:05 · ETA 14:20')
+    for the FAA plan behind these facts; empty strings without one. Airport names and codes
+    only: never coordinates."""
+    f = flight_of(facts)
+    if f is None:
+        return "", ""
+    dep, arr = f.departure_time, f.arrival_time
+    if _outbound(f, place) and f.origin:
+        text = f"filed out of {_airport_label(f.origin, facts)}"
+        text += f", departs {_clock(dep, facts)}" if dep is not None else ""
+    elif f.destination:
+        text = f"filed into {_airport_label(f.destination, facts)}"
+        text += f", ETA {_clock(arr, facts)}" if arr is not None else ""
+    else:
+        text = "filed"
+    route = [f"{f.origin or '?'} → {f.destination or '?'}"]
+    if dep is not None:
+        route.append(f"{'departed' if f.departed_at else 'departs'} {_clock(dep, facts)}")
+    if arr is not None:
+        route.append(f"ETA {_clock(arr, facts)}")
+    if f.status:
+        route.append(f.status)
+    return text, " · ".join(route)
 
 
 def template_values(
@@ -90,7 +159,9 @@ def template_values(
     dist = facts.get("distance_nm", pid) if place else None
     elev = facts.get("elevation_angle_deg", pid) if place and place.role == "viewpoint" else None
     bearing = facts.get("bearing_from_place_deg", pid) if place else None
-    return {
+    filed, filed_route = filed_texts(facts, place)
+    filed_only = isinstance(facts, FiledFacts)
+    values = {
         "aircraft": t.type_desc or t.type_code or "Unknown aircraft",
         "type_code": t.type_code or "",
         "registration": t.registration or "",
@@ -113,7 +184,13 @@ def template_values(
         "eta": fmt_eta(eta_seconds(facts, place)),
         "near": facts.get("near_description") or "",
         "event": "",
+        "filed": filed,
+        "filed_route": filed_route,
+        "filed_only": "yes" if filed_only else "",
     }
+    if filed_only:  # nothing measured yet
+        values.update(altitude="", speed="", vertical="")
+    return values
 
 
 def render(template: str, values: dict[str, str]) -> str:
@@ -125,6 +202,8 @@ def render(template: str, values: dict[str, str]) -> str:
 
 
 def default_title(values: dict[str, str]) -> str:
+    if values.get("filed_only"):
+        return render(FILED_TITLE, values)
     far = not values["distance"] or float(values["distance"].split()[0]) > FAR_NM
     if far and values["near"]:
         return render("✈ {registration} {aircraft} · {near}", values)
@@ -150,6 +229,10 @@ def default_message(values: dict[str, str]) -> str:
     ]
     if values["squawk"] in ("7500", "7600", "7700"):
         lines.insert(0, f"Squawking {values['squawk']}")
+    if values.get("filed_route"):
+        lines.append(f"Filed plan: {values['filed_route']}")
+    if values.get("filed_only"):
+        lines.append("Not on ADS-B yet")
     if values["military_reasons"]:
         lines.append(f"Military: {values['military_reasons']}")
     if values["category"]:

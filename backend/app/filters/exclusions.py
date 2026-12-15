@@ -31,7 +31,8 @@ class Exclusion(ExclusionIn):
     def matches(self, facts: Facts) -> bool:
         want = self.value.strip().upper()
         if self.kind == "hex":
-            return facts.hex.upper() == want
+            # A filed flight's facts.hex is a pseudo id; its real hex, if known, is the field.
+            return want in (facts.hex.upper(), str(facts.get("hex") or "").upper())
         if self.kind == "operator":
             have = facts.get("operator")
             return bool(have) and want in str(have).upper()

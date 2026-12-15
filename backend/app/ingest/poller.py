@@ -52,6 +52,9 @@ class SourcePrefs(BaseModel):
     """Stored under the `sources` setting; included in backups. Sources are on by default."""
 
     disabled: list[str] = Field(default_factory=list, max_length=50)
+    # Flightradar24 gap-fill also covers aircraft that matched a filter in the last 30 min, not
+    # just followed ones. Off by default: matches can be many, and each lookup spends credits.
+    fr24_gap_fill_matched: bool = False
 
 
 def request_cost(src: Any, query: AreaQuery) -> float:

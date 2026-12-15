@@ -19,7 +19,7 @@ from app.classify.suggest import SuggestionPrefs
 from app.clock import Clock
 from app.db import Database
 from app.filters.exclusions import ExclusionIn, ExclusionRepo
-from app.filters.facts import ANY_VIEWPOINT
+from app.filters.facts import is_any_place
 from app.filters.models import Condition, FilterDefinition, FilterIn, Group
 from app.filters.repo import FilterRepo
 from app.ingest.poller import SourcePrefs
@@ -125,12 +125,12 @@ def remap_places(d: FilterDefinition, ids: dict[int, int]) -> FilterDefinition:
     def walk(node: Condition | Group) -> Condition | Group:
         if isinstance(node, Group):
             return node.model_copy(update={"children": [walk(c) for c in node.children]})
-        if node.place is None or node.place == ANY_VIEWPOINT:
+        if node.place is None or is_any_place(node.place):
             return node
         return node.model_copy(update={"place": ids.get(node.place, node.place)})
 
     display = d.display_place_id
-    if display is not None and display != ANY_VIEWPOINT:
+    if display is not None and not is_any_place(display):
         display = ids.get(display, display)
     root = walk(d.root)
     assert isinstance(root, Group)

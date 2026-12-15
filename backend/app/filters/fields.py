@@ -692,7 +692,8 @@ for fd in [
              "Rough seconds until it reaches the airport, allowing for maneuvering onto final.",
              _pred("eta_s", "arrival"), unit="s", place=True, place_roles=("airport",)),
     FieldDef("route_known", "Route known", RT, "bool",
-             "A route database (adsb.im) knows this callsign's route.",
+             "A route is known: a filed FAA plan, a route database (adsb.im), or else the route "
+             "a Flightradar24 lookup reported for this flight.",
              lambda f, _: f.track.route.known if f.track.route else None),
     FieldDef("route_origin", "Claimed origin", RT, "string",
              "ICAO code of the leg's departure airport, e.g. KDEN.", _route_value("origin"),
@@ -742,6 +743,11 @@ for fd in [
              "Seconds until the FAA's estimated arrival at this airport, when the plan is filed "
              "to it. Negative = that long ago.", _filed_eta, unit="s", place=True,
              place_roles=("airport",)),
+    FieldDef("filed_only", "Filed, not on ADS-B yet", FP, "bool",
+             "True for a filed FAA flight that no live source has seen yet (only filters with "
+             "'Also alert on filed flights' see those); false for every aircraft on ADS-B. "
+             "Use it to alert only before, or only after, the aircraft shows up.",
+             lambda f, _: bool(getattr(f, "filed_only", False))),
     FieldDef("local_hour", "Time of day", TM, "number",
              "Local time as hours, e.g. 6.5 = 06:30. Use 'between' for a window.",
              lambda f, _: (d := _local_dt(f)).hour + d.minute / 60, unit="h"),

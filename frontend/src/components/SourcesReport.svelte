@@ -27,6 +27,7 @@
     month?: { used: number; cap: number; pace_limit: number; requests: number; exhausted: boolean; resets_at: number }
     credits_per_flight?: number
     gap_fill?: boolean
+    gap_fill_matched?: boolean
     lookups?: { on_demand: number; gap_fill: number; cache_hits: number; found: number }
     swim?: SwimStatus
   }
@@ -64,10 +65,23 @@
   }
   let filed = $state<FiledFlight[]>([])
 
+  async function setGapFillMatched(on: boolean) {
+    try {
+      await put('/api/fr24/settings', { gap_fill_matched: on })
+    } catch (e) {
+      toast(errorMessage(e), 'error')
+    }
+    await load()
+  }
+
   async function load() {
-    r = await get<Report>('/api/sources')
-    if (r.status.some((s) => s.kind === 'schedule')) {
-      filed = (await get<{ flights: FiledFlight[] }>('/api/sources/swim/flights')).flights
+    try {
+      r = await get<Report>('/api/sources')
+      if (r.status.some((s) => s.kind === 'schedule')) {
+        filed = (await get<{ flights: FiledFlight[] }>('/api/sources/swim/flights')).flights
+      }
+    } catch {
+      // Keep showing the last report; the next refresh tries again.
     }
   }
 
@@ -173,6 +187,14 @@
                       resets {fmtTime(s.month.resets_at)}
                       {#if s.month.exhausted}<div class="error">Flightradar24 says this month's credits are used up.</div>{/if}
                     </div>
+                    {#if s.gap_fill}
+                      <div>
+                        <label class="check">
+                          <input type="checkbox" checked={!!s.gap_fill_matched} onchange={(e) => setGapFillMatched(e.currentTarget.checked)} />
+                          Also fill gaps for aircraft that matched a filter (last 30 min), not just followed ones
+                        </label>
+                      </div>
+                    {/if}
                     <button class="small" disabled={usageBusy} onclick={checkUsage}>Check FR24's own count</button>
                     {#if usage}
                       <ul class="muted">
@@ -204,9 +226,10 @@
       ({windowKey === 'last_hour' ? 'last 60–75 min' : 'last 24 h'}). "Only this source" counts aircraft no other
       source reported in that time: what you'd lose without it. Lookups of followed aircraft and receiver
       reports outside the polled areas aren't counted. Budget: at most half of each source's published limit.
-      Paid lookup sources (Flightradar24) are never polled: they answer only lookups from an aircraft's page and
-      fill gaps for aircraft your filters follow or matched once the free feeds lose them, under a monthly
-      credit cap; their positions aren't counted in this table.
+      Paid lookup sources (Flightradar24) are never polled: they answer only lookups from an aircraft's page or
+      the "Following anywhere" list, and fill gaps for aircraft your filters follow (and, if you tick the box,
+      aircraft that matched a filter) once the free feeds lose them, under a monthly credit cap; their positions
+      aren't counted in this table.
       A source switched off here stays configured and can be turned back on at any time.
     </p>
     {#if r.status.some((s) => s.kind === 'schedule')}

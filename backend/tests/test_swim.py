@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gzip
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -252,6 +253,34 @@ async def test_store_persists_prunes_and_stays_bounded(
     assert sum(len(v) for v in store.by_acid.values()) == len(store.flights)
 
 
+async def test_an_old_plan_for_a_flight_still_due_survives_prune_and_restart(db: Database) -> None:
+    # Filed 5 days ago (updated_at) but arriving now (last_relevant): memory, prune and load agree.
+    store = await make_store(db)
+    old = T0 - 5 * 86400
+    await store.apply([update(key="ref:1", sent_at=old, etd=T0 - 3600, eta=T0 + 600)])
+    await store.flush()
+    assert await store.prune(T0) == 0
+    assert [r["key"] for r in await store.db.fetchall("SELECT key FROM swim_flights")] == ["ref:1"]
+    again = SwimFlights(store.db)
+    await again.load(T0)
+    assert set(again.flights) == {"ref:1"}
+
+
+async def test_a_failed_flush_is_retried(db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = await make_store(db)
+    await store.apply([update(key="ref:1", etd=T0, eta=T0 + 3600)])
+    real = store.db.executemany
+
+    async def broken(*_a: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store.db, "executemany", broken)
+    with pytest.raises(RuntimeError):
+        await store.flush()
+    monkeypatch.setattr(store.db, "executemany", real)
+    assert await store.flush() == 1
+
+
 async def test_upcoming_lists_flights_for_your_airports(db: Database) -> None:
     store = await make_store(db)
     await store.apply([
@@ -360,7 +389,7 @@ async def test_offer_from_another_thread_wakes_the_consumer(db: Database) -> Non
 
 
 async def test_reconnects_with_exponential_backoff(
-    db: Database, monkeypatch: pytest.MonkeyPatch
+    db: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     feed, _, clock = await make_feed(db)
     monkeypatch.setattr(swim_ingest, "BACKOFF_MIN_S", 0.01)
@@ -378,10 +407,13 @@ async def test_reconnects_with_exponential_backoff(
     conn.fail = 3
 
     async def until(cond: Callable[[], bool]) -> None:
-        for _ in range(2000):
+        # Connecting runs in a worker thread, so count real time, not event-loop turns: under a
+        # loaded test run 2000 turns could pass before the thread got scheduled.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
             if cond():
                 return
-            await real_sleep(0)
+            await real_sleep(0.001)
         raise AssertionError("timed out")
 
     task = asyncio.create_task(feed._connection_loop())
@@ -391,10 +423,10 @@ async def test_reconnects_with_exponential_backoff(
         assert sleeps[:3] == [0.01, 0.02, 0.04]
         assert feed.errors == 3 and feed.last_error is None
         conn.connected = False  # the broker drops us
-        await until(lambda: feed.state != "connected")
-        await until(lambda: feed.last_error is not None)
-        assert "disconnected" in (feed.last_error or "")
-        await until(lambda: feed.state == "connected")
+        # Wait on counters, not states: "backing off" can be too brief to observe.
+        await until(lambda: feed.errors == 4)
+        await until(lambda: feed.state == "connected" and conn.attempts == 5)
+        assert any("disconnected" in r.getMessage() for r in caplog.records)
         feed.set_enabled(False)
         await until(lambda: feed.state == "off")
         assert not conn.connected

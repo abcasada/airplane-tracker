@@ -83,6 +83,7 @@
             <strong class="mono">{a.callsign || a.registration || a.hex}</strong>
             <span class="muted small">{a.type_desc || a.type_code || ''}</span>
             {#if a.military}<span class="badge mil">MIL</span>{/if}
+            {#if a.filed_key && !a.adsb_seen_at}<span class="badge" title="FAA flight plan; not seen on ADS-B">filed</span>{/if}
             {#if a.state === 'active'}<span class="badge accent">in progress</span>{/if}
           </div>
           <div class="small">

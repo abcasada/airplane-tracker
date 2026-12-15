@@ -8,6 +8,7 @@ from app.auth.deps import Ctx, CurrentUser
 from app.filters.engine import CompiledFilter
 from app.filters.exclusions import Exclusion, ExclusionIn, ExclusionRepo
 from app.filters.facts import SnapshotFacts
+from app.filters.filed import filed_id
 from app.filters.models import FilterDefinition
 
 router = APIRouter(prefix="/api", tags=["alerts"])
@@ -15,7 +16,7 @@ router = APIRouter(prefix="/api", tags=["alerts"])
 _LIST_COLUMNS = (
     "id, filter_id, filter_name, mode, hex, callsign, registration, type_code, type_desc, "
     "military, place_id, state, started_at, ended_at, closest_nm, notified, suppressed_reason, "
-    "title, photo_url, feedback"
+    "title, photo_url, feedback, filed_key, adsb_seen_at"
 )
 
 
@@ -97,11 +98,14 @@ async def get_alert(alert_id: int, ctx: Ctx, _: CurrentUser) -> dict[str, Any]:
                 FilterDefinition.model_validate_json(v["definition"]), ctx.rt().places_by_id()
             )
             explanation = compiled.explain(SnapshotFacts(alert["hex"], facts))
+    # A filed flight's notifications went out under its pseudo id before the aircraft showed up.
+    filed_hex = filed_id(alert["filed_key"]) if alert.get("filed_key") else alert["hex"]
     notes = await ctx.db.fetchall(
-        "SELECT * FROM notifications WHERE hex = ? AND sent_at >= ? AND sent_at <= ? "
+        "SELECT * FROM notifications WHERE hex IN (?, ?) AND sent_at >= ? AND sent_at <= ? "
         "ORDER BY sent_at",
-        (alert["hex"], alert["started_at"] - 1, (alert["ended_at"] or ctx.clock.now()) + 1),
-    )
+        (alert["hex"], filed_hex, alert["started_at"] - 1,
+         (alert["ended_at"] or ctx.clock.now()) + 1),
+    )  # fmt: skip
     return {
         **alert,
         "facts": facts,

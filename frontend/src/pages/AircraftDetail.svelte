@@ -37,11 +37,17 @@
       engines: number | null
     } | null
     filled_from: Record<string, string>
+    route: { origin: string; destination: string; plausible: boolean; source: string } | null
     first_seen: number
     history: [number, number, number, number | null][]
   }
 
   const SOURCE_LABELS: Record<string, string> = { faa: 'the FAA registry', hexdb: 'hexdb.io' }
+  // Route sources in priority order: a filed FAA plan, the free route database, then Flightradar24.
+  const ROUTE_SOURCES: Record<string, string> = {
+    'faa-swim': 'filed FAA flight plan', 'adsb.im': 'adsb.im route database',
+    fr24: 'Flightradar24 (from a lookup)',
+  }
   const FIELD_LABELS: Record<string, string> = {
     registration: 'registration', type_code: 'type', type_desc: 'type description',
     owner_op: 'owner', year: 'year',
@@ -120,6 +126,12 @@
         {a.distance_nm != null ? `${a.distance_nm.toFixed(1)} nm ${a.direction} of home` : ''}
         {#if a.elevation_deg != null && a.elevation_deg > 0}· {Math.round(a.elevation_deg)}° up{/if}
       </p>
+      {#if d.route}
+        <p class="small">
+          Route: <span class="mono">{d.route.origin} → {d.route.destination}</span>
+          <span class="muted">· from {ROUTE_SOURCES[d.route.source] ?? d.route.source}{d.route.plausible ? '' : ' · position doesn’t fit this route'}</span>
+        </p>
+      {/if}
       {#if a.predictions?.length}
         <ul class="small preds">
           {#each a.predictions as p (p.place_id)}<li>⏱ {describePrediction(p)}</li>{/each}

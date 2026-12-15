@@ -272,3 +272,11 @@ async def test_suggestions_api_accept_dismiss_and_backup(authed: Harness) -> Non
     assert r.status_code == 200, r.text
     prefs = await authed.ctx.db.get_json("military_suggestions")
     assert prefs["dismissed"] == [ids[0]] and prefs["dismissed_counts"] == {ids[0]: 3}
+
+    # Regression: a restored snapshot with a non-text type code broke the suggestions page.
+    backup["military_overrides"].append(
+        {"key": "hex:a0000f", "is_military": True, "snapshot": {"type_code": 5, "hex": 7}}
+    )
+    assert (await c.post("/api/backup/restore", json=backup)).status_code == 200
+    r = await c.get("/api/military/suggestions")
+    assert r.status_code == 200, r.text

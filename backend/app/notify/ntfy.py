@@ -95,7 +95,7 @@ def ntfy_payload(
         buttons: list[dict[str, Any]] = []
         if n.click_url:
             buttons.append({"action": "view", "label": "Open", "url": n.click_url})
-        if mute := action_url("mute", n.hex):
+        if actions.valid("mute", n.hex) and (mute := action_url("mute", n.hex)):
             buttons.append({"action": "http", "label": "Mute 1 day", "url": mute, "clear": True})
         if n.alert_ids and (down := action_url("down", ",".join(map(str, n.alert_ids)))):
             buttons.append({"action": "http", "label": "Not useful", "url": down, "clear": True})

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app import USER_AGENT, __version__
 from app.auth.deps import Ctx, CurrentUser
 from app.enrich.photos import planespotters_photo
+from app.enrich.routes import fit_route
 from app.filters.facts import LiveFacts
 from app.filters.fields import FIELDS
 from app.ingest.poller import SourcePrefs
@@ -54,8 +55,16 @@ async def aircraft_detail(hex_: str, ctx: Ctx, _: CurrentUser) -> dict[str, Any]
     info = track.info
     pa = info.plane_alert if info else None
     cls = track.classification
+    route = None
+    if track.route and (fit := fit_route(track.route, track.lat, track.lon)) is not None:
+        # source: faa-swim (filed plan), adsb.im, or fr24 (carried by an FR24 answer)
+        route = {
+            "origin": fit.origin, "destination": fit.destination, "plausible": fit.plausible,
+            "source": track.route.source,
+        }  # fmt: skip
     return {
         "summary": aircraft_summary(facts, rt.home(), rt.matches.get(track.hex, [])),
+        "route": route,
         "facts": general,
         "places": per_place,
         "military_reasons": list(cls.reasons) if cls else [],
@@ -164,7 +173,8 @@ async def toggle_source(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such source")
     prefs = SourcePrefs.model_validate(await ctx.db.get_json("sources", {}))
     off = [n for n in prefs.disabled if n != name] + ([] if body.enabled else [name])
-    await ctx.db.set_json("sources", SourcePrefs(disabled=off).model_dump())
+    prefs = prefs.model_copy(update={"disabled": off})
+    await ctx.db.set_json("sources", prefs.model_dump())
     await ctx.db.audit(ctx.clock.now(), user.username, "sources.toggle", {name: body.enabled})
     await rt.reload_sources()
     return {"name": name, "enabled": body.enabled}
@@ -238,7 +248,11 @@ async def watchlist(ctx: Ctx, _: CurrentUser) -> list[dict[str, Any]]:
             live = {
                 "hex": t.hex, "callsign": t.callsign, "altitude_ft": t.altitude_ft,
                 "on_ground": t.on_ground, "gs_kt": t.gs_kt, "near": f.get("near_description"),
-                "seen_s": round(ectx.now - t.last_seen, 1),
+                "seen_s": round(ectx.now - t.last_seen, 1), "sources": t.sources(ectx.now),
             }  # fmt: skip
-        out.append({**e, "filters": [names.get(i, "?") for i in e["filter_ids"]], "live": live})
+        # Lost: no free source heard it lately (an FR24 position alone doesn't count), so the
+        # UI offers an on-demand FR24 lookup.
+        lost = not any(rt.free_heard(t, ectx.now) for t in tracks)
+        filters = [names.get(i, "?") for i in e["filter_ids"]]
+        out.append({**e, "filters": filters, "live": live, "lost": lost})
     return out
