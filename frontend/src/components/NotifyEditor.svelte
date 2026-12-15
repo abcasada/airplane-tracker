@@ -20,10 +20,17 @@
 
 <div class="stack">
   <label class="check"><input type="checkbox" bind:checked={n.enabled} /> Send notifications for this filter</label>
-  <label class="check" title="Needs FAA SWIM (Settings → Sources). Conditions on position, height, prediction and history are unknown for these flights, so put 'Filed to arrive here' next to them in an 'any of' group.">
+  <label class="check check-top">
     <input type="checkbox" bind:checked={definition.include_filed} />
-    Also alert on filed flights not yet seen on ADS-B
-    <span class="hint">FAA flight plans to or from your airports, hours ahead (e.g. "C-17 RCH123 filed into your airport, ETA 14:20"); the same notification updates when the aircraft shows up</span>
+    <span class="check-text">
+      Also alert on filed flights not yet seen on ADS-B
+      <span class="hint">
+        FAA flight plans to or from your airports, hours ahead (e.g. "C-17 RCH123 filed into your
+        airport, ETA 14:20"). The same notification updates when the aircraft shows up. Needs FAA
+        SWIM. Position, height and prediction are unknown for these flights, so pair "Arriving soon"
+        with "Filed to arrive here" in an "any of" group.
+      </span>
+    </span>
   </label>
 
   {#if n.enabled}
@@ -133,6 +140,11 @@
 </div>
 
 <style>
+  .check-top { align-items: flex-start; }
+  .check-top input { margin-top: 0.2em; }
+  .check-text { display: grid; gap: 2px; min-width: 0; }
+  .check-text .hint { font-size: 0.78rem; color: var(--text-muted); }
+
   .when {
     display: flex;
     flex-wrap: wrap;
