@@ -1,21 +1,30 @@
-# Handoff (2026-11-17)
+# Handoff (2026-12-14)
 
 For whoever (human or LLM) continues this project. Read `CLAUDE.md` first (rules and architecture
 map), then this file. Deeper docs: `docs/PLAN.md` (design and history), `docs/SOURCES.md` (data
 sources and sign-ups), `docs/NTFY.md`, `docs/DEPLOY.md`. Delete or update this file when it stops
 being true.
 
-## Autonomous session 2026-12-06 (in progress, stopped at a usage limit)
+## Autonomous sessions 2026-12-06 and 2026-12-14 (summary)
 
-- **Done on `claude/integration-3`** (all backend checks pass, 265 tests; frontend check, 46 tests
-  and build clean): review fixes from PRs #5–#7 (FR24 credit charging and callsign fallback,
-  military suggestions 500), FR24 gap-fill followed-only by default plus opt-in setting, FR24
-  route fallback, "Look up on FR24" for lost followed aircraft, "any active airport/area" places
-  (-1/-2) as simple-mode defaults, simple-mode "within N min", opt-in alerts for filed flights not
-  yet on ADS-B (migration 0010), SWIM store prune/load/flush fixes, de-flaked SWIM reconnect test.
-- **Next:** wait for CI on the PR, merge, deploy (`docker compose up -d --build`, check health and
-  memory). Then finish the browser UI pass: screenshots were taken at phone and desktop widths but
-  not yet reviewed; the Sources table needs horizontal scrolling on a phone.
+- **Shipped and deployed** (PR #9, PR #10; container healthy at ~90 MB): review fixes from PRs
+  #5–#7 (FR24 credits charged for every returned row, callsign fallback, military suggestions
+  500), FR24 gap-fill followed-only by default plus an opt-in setting, FR24 route fallback, "Look
+  up on FR24" for lost followed aircraft, "any active airport/area" places (-1/-2) as simple-mode
+  defaults, simple-mode "within N min", opt-in alerts for filed flights not yet on ADS-B
+  (migration 0010), SWIM store prune/load/flush fixes, phone layout fixes (Sources report cards,
+  filed-flights option).
+- **UI checked in a headless browser** (Playwright image `mcr.microsoft.com/playwright/python`,
+  phone 390 px and desktop 1366 px) against a dev server with `RUN_BACKGROUND=false`.
+- **Decisions made for the user** are below under "Decided without the user (revisit)".
+- **The user's to-do page** is a private claude.ai artifact (link in the session memory, not in
+  the repo). Its open questions: a "Filed to arrive" row in simple mode, sound when a filed flight
+  appears, cancellation notices, re-alerting between airports, unifying "any active viewpoint",
+  coverage around airport/area places instead of home, a `route_source` field, and when to go
+  public. Read the answers there only when the user asks, then act on them.
+- **Still waiting on the user:** first-run setup (0 users, 0 places), so nothing is polled yet.
+- **Agent tip:** run npm in Docker with `--user $(id -u):$(id -g)`; root-owned `node_modules`
+  left in worktrees can't be removed without a container.
 
 ## Where we are
 
